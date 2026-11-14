@@ -22,12 +22,13 @@ use crate::protocol::{
     byte, check, coolboost_set_input, decode_coolboost, decode_duty, decode_fan_mode, decode_kb_timeout,
     decode_lcd_overdrive, decode_misc, decode_rgb, decode_sensor, decode_turbo_led, decode_usb_charge, decode_win_key,
     fan_behavior_input, fan_speed_input, kb_backlight_payload, kb_timeout_set_input, lcd_overdrive_set_input,
-    misc_input, rgb_zone_input, usb_charge_set_input, win_key_set_input, FanGroup, FanMode, FirmwareError, GpuMode,
-    GpuOc, KbBacklight, KbEffect, Method, MiscSetting, Rgb, Sensor, COOLBOOST_GET, FAN_SLOTS, KB_MAX_BRIGHTNESS,
-    KB_MAX_SPEED, KB_TIMEOUTS, KB_TIMEOUT_GET, KB_ZONES, LAUNCH_MANAGER_OFF, LAUNCH_MANAGER_ON, PROFILE_GET,
-    TURBO_LED_ID, TURBO_LED_OFF, TURBO_LED_ON, USB_CHARGE_FLOORS, USB_CHARGE_GET, VALID_TEMP_C,
+    misc_input, rgb_zone_input, usb_charge_set_input, win_key_set_input, Arg, FanGroup, FanMode, FirmwareError,
+    GpuMode, GpuOc, KbBacklight, KbEffect, Method, MiscSetting, Rgb, Sensor, COOLBOOST_GET, FAN_SLOTS,
+    KB_MAX_BRIGHTNESS, KB_MAX_SPEED, KB_TIMEOUTS, KB_TIMEOUT_GET, KB_ZONES, LAUNCH_MANAGER_OFF, LAUNCH_MANAGER_ON,
+    PROFILE_GET, TURBO_LED_ID, TURBO_LED_OFF, TURBO_LED_ON, USB_CHARGE_FLOORS, USB_CHARGE_GET, VALID_TEMP_C,
 };
 use crate::settings::Settings;
+use crate::smbios::AcerSmbios;
 use std::fmt;
 
 /// Everything a controller operation can fail with.
@@ -80,6 +81,23 @@ pub trait Backend {
     /// # Errors
     /// `Error::Wmi` when the call fails or its output is not a byte array.
     fn get_bytes(&self, m: Method, input: u64) -> Result<Vec<u8>>;
+
+    /// Call a method with several inputs (`Method::arg_names`); returns one `Vec` per output
+    /// parameter, with one element for a scalar and n for an array.
+    ///
+    /// # Errors
+    /// `Error::Wmi` when the call fails; the default implementation always fails.
+    fn call_args(&self, m: Method, _args: &[Arg]) -> Result<Vec<Vec<u64>>> {
+        Err(Error::Wmi(format!("{}: multi-parameter calls not supported", m.name())))
+    }
+
+    /// The raw SMBIOS table data (`MSSMBios_RawSMBiosTables.SMBiosData`), for `smbios::parse`.
+    ///
+    /// # Errors
+    /// `Error::Wmi` when it can't be read; the default implementation always fails.
+    fn smbios(&self) -> Result<Vec<u8>> {
+        Err(Error::Wmi("SMBIOS not available".into()))
+    }
 }
 
 /// Call a method and check its status byte; returns the payload.
@@ -131,6 +149,9 @@ pub struct Capabilities {
     pub kb_timeout: bool,
     /// Power-off USB charging can be set.
     pub usb_charge: bool,
+    /// Acer's OEM SMBIOS structures (gaming-interface version, keyboard type, ...); empty when the
+    /// table can't be read.
+    pub smbios: AcerSmbios,
 }
 
 impl Capabilities {
@@ -176,6 +197,7 @@ impl Capabilities {
         c.win_key = query(b, Method::GetGamingProfile, PROFILE_GET, decode_win_key).is_ok();
         // Lighting effects ride on the same firmware block as the zone colors.
         c.kb_effects = c.zones != 0;
+        c.smbios = b.smbios().map(|t| AcerSmbios::parse(&t)).unwrap_or_default();
         c
     }
 
@@ -194,6 +216,12 @@ impl Capabilities {
     #[must_use]
     pub fn has_group(&self, g: FanGroup) -> bool {
         self.group_slots(g).next().is_some()
+    }
+
+    /// Turbo mode has something to drive: the Turbo LED, GPU overclocking or fans.
+    #[must_use]
+    pub fn has_turbo(&self) -> bool {
+        self.turbo_led || self.gpu_oc || self.fan_slots != 0
     }
 
     /// Keyboard zone `idx` (0-based) exists.
@@ -630,7 +658,7 @@ impl<B: Backend> Controller<B> {
     /// it on on battery, `Error::Os` when Eco's limits can't be removed, or a firmware or WMI
     /// failure (`Error::Hw`, `Error::Wmi`); the settings are left as they were.
     pub fn set_turbo(&mut self, on: bool) -> Result<()> {
-        if !(self.caps.turbo_led || self.caps.gpu_oc || self.caps.fan_slots != 0) {
+        if !self.caps.has_turbo() {
             return Err(Error::NotPresent("Turbo"));
         }
         if on {
@@ -1263,6 +1291,13 @@ pub mod mock {
         pub fail: RefCell<Option<(Method, u64)>>,
         /// Every call fails with a WMI error and is not recorded.
         pub wmi_down: RefCell<bool>,
+        /// Every `call_args`, in order.
+        pub args_calls: RefCell<Vec<(Method, Vec<Arg>)>>,
+        /// Outputs per `call_args` method (any arguments); unmocked methods fail like a
+        /// missing WMI class.
+        pub args_replies: RefCell<HashMap<Method, Vec<Vec<u64>>>>,
+        /// `smbios()` data; `None` fails like a missing table.
+        pub smbios: RefCell<Option<Vec<u8>>>,
     }
 
     impl Mock {
@@ -1313,6 +1348,8 @@ pub mod mock {
                 ((Method::GetGamingSysInfo, 0x1101), 0x1200),
             ];
             m.replies.borrow_mut().extend(r);
+            // SMBIOS 0xAC: gaming interface 2.63 (the MOF's version), keyboard area 3 zones.
+            *m.smbios.borrow_mut() = Some(vec![0xAC, 9, 0, 0, 2, 63, 0x08, 3, 0, 0, 0]);
             m
         }
 
@@ -1379,6 +1416,21 @@ pub mod mock {
 
         fn get_bytes(&self, _m: Method, _input: u64) -> Result<Vec<u8>> {
             Err(Error::Wmi("not mocked".into()))
+        }
+
+        fn call_args(&self, m: Method, args: &[Arg]) -> Result<Vec<Vec<u64>>> {
+            if *self.wmi_down.borrow() {
+                return Err(Error::Wmi("0x80041003".into()));
+            }
+            self.args_calls.borrow_mut().push((m, args.to_vec()));
+            self.args_replies.borrow().get(&m).cloned().ok_or_else(|| Error::Wmi(format!("{} not found", m.class())))
+        }
+
+        fn smbios(&self) -> Result<Vec<u8>> {
+            if *self.wmi_down.borrow() {
+                return Err(Error::Wmi("0x80041003".into()));
+            }
+            self.smbios.borrow().clone().ok_or_else(|| Error::Wmi("no SMBIOS tables".into()))
         }
     }
 }

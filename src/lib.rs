@@ -8,6 +8,7 @@
 //! - `fan_curve`: the software fan curves of Balanced and Eco.
 //! - `eco_limits`: Eco's Windows-side limits (power plan, nvidia-smi).
 //! - `settings`: the settings file.
+//! - `smbios`: Acer's OEM SMBIOS structures (gaming-interface version, keyboard type, hotkeys).
 //! - `gui`: the Win32 window and tray icon; `status_report`: `--status`.
 //! - `system`: small Windows helpers (System32 programs, power status).
 
@@ -17,6 +18,7 @@ pub mod fan_curve;
 pub mod gui;
 pub mod protocol;
 pub mod settings;
+pub mod smbios;
 pub mod status_report;
 pub mod system;
 pub mod wmi;

@@ -21,8 +21,10 @@ use crate::protocol::{
     VK_LAUNCH_APP1, VK_PREDATOR_KEY,
 };
 use crate::settings;
+use crate::status_report;
 use crate::system::{
-    display_adapter_ids, hidden_command, pending_gpu_mode, power_status, remember_pending_gpu_mode, size_u32,
+    display_adapter_ids, firmware_ids, hidden_command, pending_gpu_mode, power_status, remember_pending_gpu_mode,
+    reveal_in_explorer, size_u32,
 };
 use crate::wmi::{EventStream, Wmi};
 use windows::core::{w, HSTRING, PCWSTR};
@@ -60,15 +62,16 @@ use windows::Win32::UI::WindowsAndMessaging::{
     GetCursorPos, GetDlgCtrlID, GetDlgItem, GetForegroundWindow, GetMessageW, GetWindowLongPtrW, GetWindowTextW,
     GetWindowThreadProcessId, IsDialogMessageW, IsIconic, IsWindow, IsWindowVisible, KillTimer, LoadCursorW,
     MessageBoxW, PostMessageW, PostQuitMessage, RegisterClassExW, RegisterWindowMessageW, SendMessageW,
-    SetForegroundWindow, SetTimer, SetWindowLongPtrW, SetWindowTextW, ShowWindow, SwitchToThisWindow,
+    SetForegroundWindow, SetTimer, SetWindowLongPtrW, SetWindowPos, SetWindowTextW, ShowWindow, SwitchToThisWindow,
     SystemParametersInfoW, TrackPopupMenu, TranslateMessage, ASFW_ANY, CW_USEDEFAULT, GWLP_USERDATA, HICON, HMENU,
     ICONINFO, IDC_ARROW, IDNO, IDYES, MB_DEFBUTTON2, MB_ICONERROR, MB_ICONQUESTION, MB_OK, MB_YESNOCANCEL, MF_CHECKED,
     MF_SEPARATOR, MF_STRING, MF_UNCHECKED, MSG, NONCLIENTMETRICSW, RI_KEY_BREAK, RI_KEY_E0, SIZE_MINIMIZED,
-    SIZE_RESTORED, SPI_GETNONCLIENTMETRICS, SW_HIDE, SW_SHOWNORMAL, SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS,
-    TPM_RIGHTBUTTON, WINDOW_EX_STYLE, WINDOW_STYLE, WM_APP, WM_APPCOMMAND, WM_CLOSE, WM_COMMAND, WM_CONTEXTMENU,
-    WM_CTLCOLORSTATIC, WM_DESTROY, WM_DRAWITEM, WM_ENDSESSION, WM_HSCROLL, WM_INPUT, WM_LBUTTONDBLCLK, WM_LBUTTONUP,
-    WM_POWERBROADCAST, WM_RBUTTONUP, WM_SETFONT, WM_SIZE, WM_TIMER, WM_USER, WNDCLASSEXW, WS_CAPTION, WS_CHILD,
-    WS_GROUP, WS_MINIMIZEBOX, WS_OVERLAPPED, WS_SYSMENU, WS_TABSTOP, WS_VISIBLE, WS_VSCROLL,
+    SIZE_RESTORED, SPI_GETNONCLIENTMETRICS, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOZORDER, SW_HIDE, SW_SHOWNORMAL,
+    SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS, TPM_RIGHTBUTTON, WINDOW_EX_STYLE, WINDOW_STYLE, WM_APP, WM_APPCOMMAND,
+    WM_CLOSE, WM_COMMAND, WM_CONTEXTMENU, WM_CTLCOLORSTATIC, WM_DESTROY, WM_DRAWITEM, WM_ENDSESSION, WM_HSCROLL,
+    WM_INPUT, WM_LBUTTONDBLCLK, WM_LBUTTONUP, WM_POWERBROADCAST, WM_RBUTTONUP, WM_SETFONT, WM_SIZE, WM_TIMER, WM_USER,
+    WNDCLASSEXW, WS_CAPTION, WS_CHILD, WS_GROUP, WS_MINIMIZEBOX, WS_OVERLAPPED, WS_SYSMENU, WS_TABSTOP, WS_VISIBLE,
+    WS_VSCROLL,
 };
 
 /// Window class; a second instance finds the running one by it.
@@ -101,6 +104,7 @@ const ID_ZONE: i32 = 140; // + zone
 const ID_KB_COLOR: i32 = 144;
 const ID_SENSOR: i32 = 150; // + index in Sensor::ALL
 const ID_STATUS: i32 = 160;
+const ID_DETECT: i32 = 161;
 // Tray menu items.
 const IDM_SHOW: usize = 200;
 const IDM_TURBO: usize = 201;
@@ -108,6 +112,7 @@ const IDM_EXIT: usize = 202;
 const IDM_TURBO_BUTTON: usize = 203;
 const IDM_ECO: usize = 204;
 const IDM_BALANCED: usize = 205;
+const IDM_DETECT: usize = 206;
 
 /// Tray icon callback (mouse message in the low word of lParam).
 const WM_APP_TRAY: u32 = WM_APP + 1;
@@ -253,6 +258,79 @@ fn scale_px(v: i32, scale: f32) -> i32 {
     (v as f32 * scale).round() as i32
 }
 
+/// Main window style (also used to size it from its client area).
+const MAIN_STYLE: WINDOW_STYLE = WINDOW_STYLE(WS_OVERLAPPED.0 | WS_CAPTION.0 | WS_SYSMENU.0 | WS_MINIMIZEBOX.0);
+/// Layout in 96-DPI pixels: client width, group box x and width, first control x, gaps.
+const CLIENT_W: i32 = 460;
+const GROUP_X: i32 = 8;
+const GROUP_W: i32 = 444;
+const ROW_X: i32 = 20;
+const GAP_X: i32 = 6;
+const GAP_Y: i32 = 6;
+/// Space above a group's first row (its title) and below its last row.
+const GROUP_TOP: i32 = 20;
+const GROUP_BOTTOM: i32 = 10;
+
+/// What a layout row control is.
+#[derive(Clone, Copy)]
+enum Kind<'a> {
+    Label(&'a str),
+    Check(&'a str),
+    /// Push-like check box; `true` starts a Tab group.
+    Toggle(&'a str, bool),
+    /// Radio button; `true` starts its group.
+    Radio(&'a str, bool),
+    Combo(&'a [&'a str]),
+    Slider(u8, u8),
+    /// Owner-drawn colour swatch button.
+    Swatch(&'a str),
+    Button(&'a str),
+}
+
+impl Kind<'_> {
+    /// Height in 96-DPI pixels, and the offset from the row's top that lines it up with labels.
+    const fn metrics(self) -> (i32, i32) {
+        match self {
+            Kind::Toggle(..) => (28, 0),
+            Kind::Slider(..) => (28, -2),
+            Kind::Swatch(_) => (30, 0),
+            Kind::Combo(_) => (24, -1),
+            _ => (24, 0),
+        }
+    }
+}
+
+/// One control of a layout row: what it is, its id (-1 when never addressed), its width, and
+/// whether this laptop has the feature. Hidden controls are still created (so the code that
+/// addresses controls by id needs no checks) but take no space.
+struct Ctl<'a> {
+    kind: Kind<'a>,
+    id: i32,
+    w: i32,
+    show: bool,
+}
+
+/// x of each control of a row: shown ones packed left to right from `x0` with `GAP_X` between;
+/// hidden ones get the x where they would go, without advancing it.
+fn pack_row(x0: i32, items: &[(i32, bool)]) -> Vec<i32> {
+    let mut x = x0;
+    items
+        .iter()
+        .map(|&(w, show)| {
+            let at = x;
+            if show {
+                x += w + GAP_X;
+            }
+            at
+        })
+        .collect()
+}
+
+/// Height of a row: its tallest shown control, 0 when nothing in it is shown.
+fn row_height(items: &[(i32, bool)]) -> i32 {
+    items.iter().filter(|(_, show)| *show).map(|(h, _)| *h).max().unwrap_or(0)
+}
+
 /// `debug.log` next to the settings, only when a file named `debug` exists there.
 fn open_debug_log() -> Option<(std::fs::File, std::time::Instant)> {
     let dir = settings::path()?.parent()?.to_path_buf();
@@ -305,11 +383,6 @@ impl App {
         self.child(w!("STATIC"), text, SS_CENTERIMAGE_ | SS_ENDELLIPSIS_, x, y, w, 24, id)
     }
 
-    /// Group box frame around a section.
-    unsafe fn group(&self, text: &str, x: i32, y: i32, w: i32, h: i32) {
-        self.child(w!("BUTTON"), text, BS_GROUPBOX_, x, y, w, h, -1);
-    }
-
     /// Horizontal slider over `min..=max`; page steps of 10 on wide ranges, else 1.
     #[allow(clippy::too_many_arguments, reason = "rectangle, id, range and tick style of one slider")]
     unsafe fn trackbar(&self, x: i32, y: i32, w: i32, id: i32, min: u8, max: u8, ticks: bool) -> HWND {
@@ -357,153 +430,203 @@ impl App {
         }
     }
 
-    /// Create every control, one group box at a time. Controls for features this machine lacks are
-    /// disabled or hidden.
-    unsafe fn build(&mut self) {
-        let caps = self.ctl.caps.clone();
-        self.build_monitoring(&caps);
-        self.build_fans(&caps);
-        self.build_performance(&caps);
-        self.build_keyboard(&caps);
-        self.build_system(&caps);
-        self.child(w!("STATIC"), "", SS_CENTERIMAGE_ | SS_ENDELLIPSIS_, 12, 544, 436, 22, ID_STATUS);
+    /// Create one control of a layout row at a 96-DPI position.
+    unsafe fn make(&self, kind: Kind, x: i32, y: i32, w: i32, id: i32) -> HWND {
+        let tab = WS_TABSTOP.0;
+        let group = |first: bool| if first { WS_GROUP.0 } else { 0 };
+        match kind {
+            Kind::Label(text) => self.label(text, x, y, w, id),
+            Kind::Check(text) => self.child(w!("BUTTON"), text, BS_AUTOCHECKBOX_ | tab, x, y, w, 24, id),
+            Kind::Toggle(text, first) => {
+                self.child(w!("BUTTON"), text, BS_AUTOCHECKBOX_ | BS_PUSHLIKE_ | tab | group(first), x, y, w, 28, id)
+            }
+            Kind::Radio(text, first) => {
+                self.child(w!("BUTTON"), text, BS_AUTORADIOBUTTON_ | tab | group(first), x, y, w, 24, id)
+            }
+            Kind::Combo(items) => self.combo(x, y, w, id, items),
+            Kind::Slider(min, max) => self.trackbar(x, y, w, id, min, max, true),
+            Kind::Swatch(text) => self.child(w!("BUTTON"), text, BS_OWNERDRAW_ | tab, x, y, w, 30, id),
+            Kind::Button(text) => self.child(w!("BUTTON"), text, tab, x, y, w, 24, id),
+        }
     }
 
-    /// One label per sensor; sensors that don't answer are hidden.
-    unsafe fn build_monitoring(&mut self, caps: &Capabilities) {
-        self.group("Monitoring", 8, 6, 444, 82);
-        for (i, s) in (0..).zip(Sensor::ALL.iter()) {
-            let x = 20 + (i % 3) * 145;
-            let y = 26 + (i / 3) * 26;
-            let h = self.label(&format_sensor(*s, None, None), x, y, 140, ID_SENSOR + i);
-            if !caps.sensors.contains(s) {
+    /// Create one row of controls at `y`; returns the y below it, or `y` itself when nothing in
+    /// the row is shown.
+    unsafe fn row(&self, y: i32, ctls: &[Ctl]) -> i32 {
+        let widths: Vec<(i32, bool)> = ctls.iter().map(|c| (c.w, c.show)).collect();
+        let heights: Vec<(i32, bool)> = ctls.iter().map(|c| (c.kind.metrics().0, c.show)).collect();
+        for (c, x) in ctls.iter().zip(pack_row(ROW_X, &widths)) {
+            let h = self.make(c.kind, x, y + c.kind.metrics().1, c.w, c.id);
+            if !c.show {
                 let _ = ShowWindow(h, SW_HIDE);
             }
         }
+        match row_height(&heights) {
+            0 => y,
+            h => y + h + GAP_Y,
+        }
+    }
+
+    /// A group box titled `title` around `rows`, starting at `y`; returns the y below it. When no
+    /// row has a shown control the group is left out (its hidden controls are still created).
+    unsafe fn section(&self, title: &str, y: i32, rows: &[&[Ctl]]) -> i32 {
+        if !rows.iter().any(|r| r.iter().any(|c| c.show)) {
+            for r in rows {
+                self.row(y, r);
+            }
+            return y;
+        }
+        let frame = self.child(w!("BUTTON"), title, BS_GROUPBOX_, GROUP_X, y, GROUP_W, GROUP_TOP, -1);
+        let mut next = y + GROUP_TOP;
+        for r in rows {
+            next = self.row(next, r);
+        }
+        let bottom = next - GAP_Y + GROUP_BOTTOM;
+        let flags = SWP_NOMOVE | SWP_NOZORDER | SWP_NOACTIVATE;
+        let _ = SetWindowPos(frame, None, 0, 0, self.px(GROUP_W), self.px(bottom - y), flags);
+        bottom + GAP_Y
+    }
+
+    /// Create every control, one group box at a time, showing only what this laptop has, and size
+    /// the window to fit.
+    unsafe fn build(&mut self) {
+        let caps = self.ctl.caps.clone();
+        let mut y = GAP_Y;
+        y = self.build_monitoring(&caps, y);
+        y = self.build_fans(&caps, y);
+        y = self.build_performance(&caps, y);
+        y = self.build_keyboard(&caps, y);
+        y = self.build_system(&caps, y);
+        // Status line and the read-only Detect button (writes a full feature report).
+        let bottom = self.row(
+            y,
+            &[
+                Ctl { kind: Kind::Label(""), id: ID_STATUS, w: 330, show: true },
+                Ctl { kind: Kind::Button("Detect"), id: ID_DETECT, w: 98, show: true },
+            ],
+        );
+        self.fit_window(bottom);
+    }
+
+    /// Resize the window so its client area is `CLIENT_W` x `height` (96-DPI pixels).
+    unsafe fn fit_window(&self, height: i32) {
+        let mut rc = RECT { left: 0, top: 0, right: self.px(CLIENT_W), bottom: self.px(height) };
+        let _ = AdjustWindowRectEx(&raw mut rc, MAIN_STYLE, false, WINDOW_EX_STYLE(0));
+        let flags = SWP_NOMOVE | SWP_NOZORDER | SWP_NOACTIVATE;
+        let _ = SetWindowPos(self.hwnd, None, 0, 0, rc.right - rc.left, rc.bottom - rc.top, flags);
+    }
+
+    /// One label per sensor that answers, three per row.
+    unsafe fn build_monitoring(&mut self, caps: &Capabilities, y: i32) -> i32 {
+        let texts: Vec<String> = Sensor::ALL.iter().map(|s| format_sensor(*s, None, None)).collect();
+        let ctls: Vec<Ctl> = Sensor::ALL
+            .iter()
+            .enumerate()
+            .map(|(i, s)| Ctl {
+                kind: Kind::Label(&texts[i]),
+                id: row_id(ID_SENSOR, i),
+                w: 138,
+                show: caps.sensors.contains(s),
+            })
+            .collect();
+        let (shown, hidden): (Vec<Ctl>, Vec<Ctl>) = ctls.into_iter().partition(|c| c.show);
+        let mut rows: Vec<&[Ctl]> = shown.chunks(3).collect();
+        rows.push(&hidden);
+        self.section("Monitoring", y, &rows)
     }
 
     /// Auto / Max / Custom and a speed slider per fan group, and CoolBoost.
-    unsafe fn build_fans(&mut self, caps: &Capabilities) {
-        let tab = WS_TABSTOP.0;
-        self.group("Fans", 8, 94, 444, 118);
-        for (row, g) in (0..).zip(FanGroup::ALL) {
-            let base = fan_row(g);
-            let y = 114 + row * 32;
-            let present = caps.has_group(g);
-            self.label(g.label(), 20, y, 40, -1);
-            // One radio button per `FAN_MODES` entry: (text, x, width).
-            let radios = [("Auto", 62, 56), ("Max", 120, 50), ("Custom", 172, 66)];
-            for (i, (text, x, width)) in (0..).zip(radios) {
-                let style = BS_AUTORADIOBUTTON_ | tab | if i == 0 { WS_GROUP.0 } else { 0 };
-                let h = self.child(w!("BUTTON"), text, style, x, y, width, 24, ID_FAN_RADIO + base + i);
-                let _ = EnableWindow(h, present);
-            }
-            let track = self.trackbar(240, y - 2, 168, ID_FAN_TRACK + base, 0, 100, true);
-            let _ = EnableWindow(track, present);
-            self.label("", 410, y, 38, ID_FAN_PCT + base);
-        }
-
-        let h = self.child(
-            w!("BUTTON"),
-            "CoolBoost (stronger Auto fan curve)",
-            BS_AUTOCHECKBOX_ | tab,
-            20,
-            178,
-            300,
-            24,
-            ID_COOLBOOST,
-        );
-        let _ = EnableWindow(h, caps.coolboost);
+    unsafe fn build_fans(&mut self, caps: &Capabilities, y: i32) -> i32 {
+        let rows: Vec<Vec<Ctl>> = FanGroup::ALL
+            .into_iter()
+            .map(|g| {
+                let base = fan_row(g);
+                let show = caps.has_group(g);
+                vec![
+                    Ctl { kind: Kind::Label(g.label()), id: -1, w: 36, show },
+                    Ctl { kind: Kind::Radio("Auto", true), id: ID_FAN_RADIO + base, w: 52, show },
+                    Ctl { kind: Kind::Radio("Max", false), id: ID_FAN_RADIO + base + 1, w: 48, show },
+                    Ctl { kind: Kind::Radio("Custom", false), id: ID_FAN_RADIO + base + 2, w: 64, show },
+                    Ctl { kind: Kind::Slider(0, 100), id: ID_FAN_TRACK + base, w: 160, show },
+                    Ctl { kind: Kind::Label(""), id: ID_FAN_PCT + base, w: 36, show },
+                ]
+            })
+            .collect();
+        let coolboost = [Ctl {
+            kind: Kind::Check("CoolBoost (stronger Auto fan curve)"),
+            id: ID_COOLBOOST,
+            w: 300,
+            show: caps.coolboost,
+        }];
+        let mut all: Vec<&[Ctl]> = rows.iter().map(Vec::as_slice).collect();
+        all.push(&coolboost);
+        self.section("Fans", y, &all)
     }
 
     /// The three modes, GPU overclock, LCD overdrive and GPU mode.
-    unsafe fn build_performance(&mut self, caps: &Capabilities) {
-        let tab = WS_TABSTOP.0;
-        self.group("Performance", 8, 218, 444, 92);
-        let h = self.child(
-            w!("BUTTON"),
-            "Turbo",
-            BS_AUTOCHECKBOX_ | BS_PUSHLIKE_ | tab | WS_GROUP.0,
-            20,
-            238,
-            58,
-            28,
-            ID_TURBO,
-        );
-        let _ = EnableWindow(h, caps.turbo_led || caps.gpu_oc || caps.fan_slots != 0);
-        let h =
-            self.child(w!("BUTTON"), "Balanced", BS_AUTOCHECKBOX_ | BS_PUSHLIKE_ | tab, 82, 238, 68, 28, ID_BALANCED);
-        let _ = EnableWindow(h, caps.fan_slots != 0);
-        // Eco is always enabled: its CPU/GPU limits work on any machine, its fan part follows the
-        // detected fans.
-        self.child(w!("BUTTON"), "Eco", BS_AUTOCHECKBOX_ | BS_PUSHLIKE_ | tab, 154, 238, 50, 28, ID_ECO);
-        self.label("GPU OC", 210, 240, 46, -1);
-        let h = self.combo(258, 239, 84, ID_GPU_OC, &GpuOc::ALL.map(GpuOc::label));
-        let _ = EnableWindow(h, caps.gpu_oc);
-        let h = self.child(w!("BUTTON"), "LCD overdrive", BS_AUTOCHECKBOX_ | tab, 348, 240, 100, 24, ID_LCD);
-        let _ = EnableWindow(h, caps.lcd_overdrive);
-        self.label("GPU mode", 20, 276, 62, -1);
-        let h = self.combo(84, 275, 150, ID_GPU_MODE, &[GpuMode::Hybrid.label(), GpuMode::Discrete.label()]);
-        let _ = EnableWindow(h, caps.gpu_mode);
-        self.label("", 244, 276, 204, ID_GPU_MODE_NOTE);
+    unsafe fn build_performance(&mut self, caps: &Capabilities, y: i32) -> i32 {
+        let turbo = caps.has_turbo();
+        let oc_levels = GpuOc::ALL.map(GpuOc::label);
+        let gpu_modes = [GpuMode::Hybrid.label(), GpuMode::Discrete.label()];
+        let modes = [
+            Ctl { kind: Kind::Toggle("Turbo", true), id: ID_TURBO, w: 58, show: turbo },
+            Ctl { kind: Kind::Toggle("Balanced", false), id: ID_BALANCED, w: 68, show: caps.fan_slots != 0 },
+            // Eco's CPU/GPU limits work on any machine; its fan part follows the detected fans.
+            Ctl { kind: Kind::Toggle("Eco", false), id: ID_ECO, w: 50, show: true },
+            Ctl { kind: Kind::Label("GPU OC"), id: -1, w: 44, show: caps.gpu_oc },
+            Ctl { kind: Kind::Combo(&oc_levels), id: ID_GPU_OC, w: 82, show: caps.gpu_oc },
+            Ctl { kind: Kind::Check("LCD overdrive"), id: ID_LCD, w: 100, show: caps.lcd_overdrive },
+        ];
+        let gpu_mode = [
+            Ctl { kind: Kind::Label("GPU mode"), id: -1, w: 60, show: caps.gpu_mode },
+            Ctl { kind: Kind::Combo(&gpu_modes), id: ID_GPU_MODE, w: 150, show: caps.gpu_mode },
+            Ctl { kind: Kind::Label(""), id: ID_GPU_MODE_NOTE, w: 200, show: caps.gpu_mode },
+        ];
+        self.section("Performance", y, &[&modes, &gpu_mode])
     }
 
     /// Lighting effect and its options, zone colors, Win key and backlight timeout.
-    unsafe fn build_keyboard(&mut self, caps: &Capabilities) {
-        let tab = WS_TABSTOP.0;
-        self.group("Keyboard", 8, 316, 444, 164);
-        self.label("Effect", 20, 336, 46, -1);
-        self.combo(68, 336, 110, ID_KB_EFFECT, &KbEffect::ALL.map(KbEffect::label));
-        self.label("Direction", 194, 336, 60, -1);
-        self.combo(256, 336, 130, ID_KB_DIR, &["Right to left", "Left to right"]);
-        self.label("Brightness", 20, 370, 66, -1);
-        self.trackbar(88, 368, 140, ID_KB_BRIGHT, 0, KB_MAX_BRIGHTNESS / KB_BRIGHTNESS_STEP, true);
-        self.label("Speed", 240, 370, 40, -1);
-        self.trackbar(282, 368, 150, ID_KB_SPEED, 1, KB_MAX_SPEED, true);
-        for (z, column) in (0..KB_ZONES).zip(0..) {
-            let h = self.child(
-                w!("BUTTON"),
-                &format!("Zone {}", z + 1),
-                BS_OWNERDRAW_ | tab,
-                20 + column * 76,
-                406,
-                70,
-                30,
-                ID_ZONE + column,
-            );
-            if !caps.has_zone(z) {
-                let _ = ShowWindow(h, SW_HIDE);
-            }
-        }
-        self.child(w!("BUTTON"), "Effect color", BS_OWNERDRAW_ | tab, 324, 406, 116, 30, ID_KB_COLOR);
-        if !caps.kb_effects {
-            for id in [ID_KB_EFFECT, ID_KB_DIR, ID_KB_BRIGHT, ID_KB_SPEED, ID_KB_COLOR] {
-                let _ = EnableWindow(item(self.hwnd, id), false);
-            }
-        }
-        let h = self.child(w!("BUTTON"), "Win key", BS_AUTOCHECKBOX_ | tab, 20, 446, 70, 24, ID_WIN_KEY);
-        let _ = EnableWindow(h, caps.win_key);
-        self.label("Backlight off when idle", 110, 446, 140, -1);
-        let h =
-            self.combo(252, 446, 90, ID_KB_TIMEOUT, &KB_TIMEOUTS.map(kb_timeout_label).each_ref().map(String::as_str));
-        let _ = EnableWindow(h, caps.kb_timeout);
+    unsafe fn build_keyboard(&mut self, caps: &Capabilities, y: i32) -> i32 {
+        let fx = caps.kb_effects;
+        let effects = KbEffect::ALL.map(KbEffect::label);
+        let directions = ["Right to left", "Left to right"];
+        let timeouts = KB_TIMEOUTS.map(kb_timeout_label);
+        let timeouts = timeouts.each_ref().map(String::as_str);
+        let zone_names: Vec<String> = (1..=KB_ZONES).map(|z| format!("Zone {z}")).collect();
+        let effect_row = [
+            Ctl { kind: Kind::Label("Effect"), id: -1, w: 44, show: fx },
+            Ctl { kind: Kind::Combo(&effects), id: ID_KB_EFFECT, w: 110, show: fx },
+            Ctl { kind: Kind::Label("Direction"), id: -1, w: 58, show: fx },
+            Ctl { kind: Kind::Combo(&directions), id: ID_KB_DIR, w: 130, show: fx },
+        ];
+        let slider_row = [
+            Ctl { kind: Kind::Label("Brightness"), id: -1, w: 64, show: fx },
+            Ctl { kind: Kind::Slider(0, KB_MAX_BRIGHTNESS / KB_BRIGHTNESS_STEP), id: ID_KB_BRIGHT, w: 140, show: fx },
+            Ctl { kind: Kind::Label("Speed"), id: -1, w: 38, show: fx },
+            Ctl { kind: Kind::Slider(1, KB_MAX_SPEED), id: ID_KB_SPEED, w: 150, show: fx },
+        ];
+        let mut swatches: Vec<Ctl> = (0..KB_ZONES)
+            .map(|z| Ctl { kind: Kind::Swatch(&zone_names[z]), id: row_id(ID_ZONE, z), w: 70, show: caps.has_zone(z) })
+            .collect();
+        swatches.push(Ctl { kind: Kind::Swatch("Effect color"), id: ID_KB_COLOR, w: 116, show: fx });
+        let keys_row = [
+            Ctl { kind: Kind::Check("Win key"), id: ID_WIN_KEY, w: 70, show: caps.win_key },
+            Ctl { kind: Kind::Label("Backlight off when idle"), id: -1, w: 136, show: caps.kb_timeout },
+            Ctl { kind: Kind::Combo(&timeouts), id: ID_KB_TIMEOUT, w: 90, show: caps.kb_timeout },
+        ];
+        self.section("Keyboard", y, &[&effect_row, &slider_row, &swatches, &keys_row])
     }
 
     /// Boot animation and USB charging when off.
-    unsafe fn build_system(&mut self, caps: &Capabilities) {
-        let tab = WS_TABSTOP.0;
-        self.group("System", 8, 486, 444, 52);
-        let h = self.child(w!("BUTTON"), "Boot animation and sound", BS_AUTOCHECKBOX_ | tab, 20, 506, 190, 24, ID_BOOT);
-        let _ = EnableWindow(h, caps.boot_animation);
-        self.label("USB charging when off", 218, 506, 130, -1);
-        let h = self.combo(
-            350,
-            506,
-            94,
-            ID_USB_CHARGE,
-            &USB_CHARGE_FLOORS.map(usb_charge_label).each_ref().map(String::as_str),
-        );
-        let _ = EnableWindow(h, caps.usb_charge);
+    unsafe fn build_system(&mut self, caps: &Capabilities, y: i32) -> i32 {
+        let floors = USB_CHARGE_FLOORS.map(usb_charge_label);
+        let floors = floors.each_ref().map(String::as_str);
+        let row = [
+            Ctl { kind: Kind::Check("Boot animation and sound"), id: ID_BOOT, w: 186, show: caps.boot_animation },
+            Ctl { kind: Kind::Label("USB charging when off"), id: -1, w: 128, show: caps.usb_charge },
+            Ctl { kind: Kind::Combo(&floors), id: ID_USB_CHARGE, w: 94, show: caps.usb_charge },
+        ];
+        self.section("System", y, &[&row])
     }
 
     /// Reflect controller state in the controls without triggering handlers.
@@ -546,8 +669,8 @@ impl App {
             None => usize::MAX,
         };
         self.set_combo_sel(ID_GPU_MODE, gpu_mode);
+        // The note is hidden on models without a GPU mode switch.
         let note = match self.gpu_mode_next {
-            _ if !self.ctl.caps.gpu_mode => "Not available on this model".to_string(),
             Some(next) if next != self.gpu_mode_running => format!("Restart to switch to {}", next.label()),
             _ => format!("Running: {}", self.gpu_mode_running.label()),
         };
@@ -762,13 +885,19 @@ impl App {
         let check = |on: bool| if on { MF_CHECKED } else { MF_UNCHECKED };
         let s = &self.ctl.settings;
         let _ = AppendMenuW(menu, MF_STRING, IDM_SHOW, w!("Show"));
-        let _ = AppendMenuW(menu, MF_STRING | check(s.turbo), IDM_TURBO, w!("Turbo"));
-        let _ = AppendMenuW(menu, MF_STRING | check(s.balanced), IDM_BALANCED, w!("Balanced"));
+        // Same rules as the window's buttons: only what this laptop can do.
+        if self.ctl.caps.has_turbo() {
+            let _ = AppendMenuW(menu, MF_STRING | check(s.turbo), IDM_TURBO, w!("Turbo"));
+        }
+        if self.ctl.caps.fan_slots != 0 {
+            let _ = AppendMenuW(menu, MF_STRING | check(s.balanced), IDM_BALANCED, w!("Balanced"));
+        }
         let _ = AppendMenuW(menu, MF_STRING | check(s.eco), IDM_ECO, w!("Eco"));
         if self.ctl.caps.turbo_flag {
             let _ = AppendMenuW(menu, MF_STRING | check(s.turbo_button), IDM_TURBO_BUTTON, w!("Watch Turbo button"));
         }
         let _ = AppendMenuW(menu, MF_SEPARATOR, 0, None);
+        let _ = AppendMenuW(menu, MF_STRING, IDM_DETECT, w!("Detect features"));
         let _ = AppendMenuW(menu, MF_STRING, IDM_EXIT, w!("Exit"));
         let mut pt = POINT::default();
         let _ = GetCursorPos(&raw mut pt);
@@ -882,6 +1011,33 @@ impl App {
         }
     }
 
+    /// Read-only: run the exhaustive feature sweep, write it next to the settings file, and open
+    /// Explorer on it. Uses its own short-lived WMI connection; writes nothing to the firmware.
+    unsafe fn detect_features(&mut self) {
+        let (product, bios) = firmware_ids();
+        let text = match Wmi::connect() {
+            Ok(w) => status_report::detect(w, &product, &bios).0,
+            Err(e) => format!("error: {e}\n"),
+        };
+        let Some(dir) = settings::path().and_then(|p| p.parent().map(std::path::Path::to_path_buf)) else {
+            self.set_status("Detect failed: %APPDATA% is not set");
+            return;
+        };
+        let _ = std::fs::create_dir_all(&dir);
+        let safe: String =
+            product.chars().map(|c| if c.is_ascii_alphanumeric() || c == '-' { c } else { '_' }).collect();
+        let path = dir.join(if safe.is_empty() { "detect.txt".into() } else { format!("detect-{safe}.txt") });
+        match std::fs::write(&path, &text) {
+            Ok(()) => {
+                reveal_in_explorer(&path);
+                let msg = format!("Detect report written: {}", path.display());
+                self.notify_if_hidden(&msg);
+                self.set_status(&msg);
+            }
+            Err(e) => self.set_status(&format!("Detect failed: {e}")),
+        }
+    }
+
     /// Turbo from the window's button or the tray menu.
     unsafe fn toggle_turbo(&mut self) {
         let r = self.ctl.toggle_turbo();
@@ -951,6 +1107,7 @@ impl App {
                 let r = self.ctl.set_win_key(on);
                 self.done(r, if on { "Win key on" } else { "Win key locked (Windows and Menu keys off)" });
             }
+            ID_DETECT if code == BN_CLICKED_ => self.detect_features(),
             ID_BOOT if code == BN_CLICKED_ => {
                 let on = self.is_checked(ID_BOOT);
                 let r = self.ctl.set_boot_animation(on);
@@ -1185,6 +1342,7 @@ impl App {
             IDM_TURBO => self.toggle_turbo(),
             IDM_ECO => self.toggle_eco(),
             IDM_BALANCED => self.toggle_balanced(),
+            IDM_DETECT => self.detect_features(),
             IDM_TURBO_BUTTON => {
                 self.ctl.settings.turbo_button = !self.ctl.settings.turbo_button;
                 self.watch_turbo_button();
@@ -1466,15 +1624,14 @@ unsafe fn create_main_window(icon: HICON, icon_small: HICON) -> Option<(HWND, f3
 
     let dpi = u16::try_from(GetDpiForSystem()).unwrap_or(96).max(96);
     let scale = f32::from(dpi) / 96.0;
-    let style = WS_OVERLAPPED | WS_CAPTION | WS_SYSMENU | WS_MINIMIZEBOX;
-    // Client area 460 x 572 at 96 DPI (the layout in `build`).
-    let mut rc = RECT { left: 0, top: 0, right: scale_px(460, scale), bottom: scale_px(572, scale) };
-    let _ = AdjustWindowRectEx(&raw mut rc, style, false, WINDOW_EX_STYLE(0));
+    // A provisional size; `build` sizes the window to the controls this laptop has.
+    let mut rc = RECT { left: 0, top: 0, right: scale_px(CLIENT_W, scale), bottom: scale_px(572, scale) };
+    let _ = AdjustWindowRectEx(&raw mut rc, MAIN_STYLE, false, WINDOW_EX_STYLE(0));
     let hwnd = CreateWindowExW(
         WINDOW_EX_STYLE(0),
         CLASS,
         &wide(TITLE),
-        style,
+        MAIN_STYLE,
         CW_USEDEFAULT,
         CW_USEDEFAULT,
         rc.right - rc.left,
@@ -1625,6 +1782,7 @@ mod tests {
             ID_USB_CHARGE,
             ID_KB_COLOR,
             ID_STATUS,
+            ID_DETECT,
         ]);
         ids.extend((0..KB_ZONES).map(|z| row_id(ID_ZONE, z)));
         ids.extend((0..Sensor::ALL.len()).map(|i| row_id(ID_SENSOR, i)));
@@ -1647,6 +1805,38 @@ mod tests {
             assert!(row_id(ID_ZONE, KB_ZONES) <= ID_KB_COLOR);
             assert!(row_id(ID_SENSOR, Sensor::ALL.len()) <= ID_STATUS);
             assert!(row_id(ID_FAN_RADIO, FAN_MODES.len()) <= ID_FAN_TRACK);
+        }
+    }
+
+    #[test]
+    fn rows_pack_shown_controls_and_skip_hidden_ones() {
+        // Shown controls follow each other with GAP_X; hidden ones take no space.
+        assert_eq!(pack_row(20, &[(58, true), (68, false), (50, true)]), [20, 84, 84]);
+        assert_eq!(pack_row(20, &[(10, false), (10, false)]), [20, 20]);
+        assert_eq!(pack_row(20, &[]), Vec::<i32>::new());
+        // The row is as tall as its tallest shown control; empty when nothing is shown.
+        assert_eq!(row_height(&[(24, true), (28, false), (30, true)]), 30);
+        assert_eq!(row_height(&[(24, false), (28, false)]), 0);
+        assert_eq!(row_height(&[]), 0);
+    }
+
+    #[test]
+    fn widest_rows_fit_inside_the_group_box() {
+        // Every row at full width (all features present) must end inside the group box.
+        let rows: [&[i32]; 7] = [
+            &[138, 138, 138],
+            &[36, 52, 48, 64, 160, 36],
+            &[58, 68, 50, 44, 82, 100],
+            &[60, 150, 200],
+            &[44, 110, 58, 130],
+            &[64, 140, 38, 150],
+            &[70, 70, 70, 70, 116],
+        ];
+        for widths in rows {
+            let items: Vec<(i32, bool)> = widths.iter().map(|&w| (w, true)).collect();
+            let xs = pack_row(ROW_X, &items);
+            let end = xs.last().unwrap() + widths.last().unwrap();
+            assert!(end <= GROUP_X + GROUP_W, "{widths:?} ends at {end}");
         }
     }
 

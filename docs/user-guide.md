@@ -205,6 +205,7 @@ rusty-predator.exe                  open the window (and the tray icon)
 rusty-predator.exe --hidden         start in the tray only
 rusty-predator.exe --toggle         show or hide a running instance, or start with the window open
 rusty-predator.exe --status FILE    write a read-only hardware report to FILE
+rusty-predator.exe --detect FILE    write the exhaustive read-only feature report to FILE
 ```
 
 Only one instance runs at a time. Starting it again brings the running one to the front.
@@ -213,6 +214,15 @@ Only one instance runs at a time. Starting it again brings the running one to th
 raw firmware values. Run it from a command prompt in the Rusty Predator folder and accept the
 administrator prompt. The prompt returns at once; the report appears in FILE a moment later.
 Attach it when reporting a problem or a new laptop model.
+
+## Detect features
+
+The **Detect** button at the bottom of the window (also the tray icon's "Detect features", and
+`--detect`) writes a fuller version of the `--status` report: it also sweeps every misc setting,
+gaming LED, APGe function and the fan table, so it shows everything your laptop's firmware answers,
+decoded where known and raw where not. The file lands in
+`%APPDATA%\RustyPredator\detect-<model>.txt` and Explorer opens on it. Like `--status`, it only
+reads — nothing is written to the firmware. Attach it to help add full support for your model.
 
 ## Troubleshooting
 

@@ -29,15 +29,38 @@ pub enum Method {
     GetGamingKbBacklight,
     SetGamingMiscSetting,
     GetGamingMiscSetting,
+    /// `GetGamingFanTable`: read-only fan-table read, probed by the detect report. The byte
+    /// layout is not decoded; used only to show whether the firmware answers.
+    GetGamingFanTable,
+    /// `GetGamingLEDBehavior` / `SetGamingLEDBehavior`: lid or keyboard logo effect (2023+ models).
+    GetGamingLedBehavior,
+    SetGamingLedBehavior,
+    /// `GetGamingLEDColor` / `SetGamingLEDColor`: logo colour and brightness.
+    GetGamingLedColor,
+    SetGamingLedColor,
     /// `APGeAction.GetFunction` (CoolBoost, keyboard backlight timeout, ...).
     ApgeGetFunction,
     /// `APGeAction.SetFunction`.
     ApgeSetFunction,
+    /// `BatteryControl.GetBatteryHealthControlStatus`: several parameters, see `arg_names`.
+    GetBatteryHealthControlStatus,
+    /// `BatteryControl.SetBatteryHealthControl`.
+    SetBatteryHealthControl,
+}
+
+/// One input of a multi-parameter method (`Backend::call_args`). The WMI layer converts it to the
+/// CIM type the method's signature declares.
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub enum Arg {
+    /// An integer parameter (uint8 ... uint64).
+    Int(u64),
+    /// A `uint8[]` parameter.
+    Bytes(Vec<u8>),
 }
 
 impl Method {
     /// Number of variants (size of per-method caches).
-    pub const COUNT: usize = 17;
+    pub const COUNT: usize = 24;
 
     /// WMI method name, exactly as the class declares it.
     #[must_use]
@@ -58,8 +81,15 @@ impl Method {
             Method::GetGamingKbBacklight => "GetGamingKBBacklight",
             Method::SetGamingMiscSetting => "SetGamingMiscSetting",
             Method::GetGamingMiscSetting => "GetGamingMiscSetting",
+            Method::GetGamingFanTable => "GetGamingFanTable",
+            Method::GetGamingLedBehavior => "GetGamingLEDBehavior",
+            Method::SetGamingLedBehavior => "SetGamingLEDBehavior",
+            Method::GetGamingLedColor => "GetGamingLEDColor",
+            Method::SetGamingLedColor => "SetGamingLEDColor",
             Method::ApgeGetFunction => "GetFunction",
             Method::ApgeSetFunction => "SetFunction",
+            Method::GetBatteryHealthControlStatus => "GetBatteryHealthControlStatus",
+            Method::SetBatteryHealthControl => "SetBatteryHealthControl",
         }
     }
 
@@ -68,32 +98,33 @@ impl Method {
     pub const fn class(self) -> &'static str {
         match self {
             Method::ApgeGetFunction | Method::ApgeSetFunction => "APGeAction",
+            Method::GetBatteryHealthControlStatus | Method::SetBatteryHealthControl => "BatteryControl",
             _ => "AcerGamingFunction",
         }
     }
 
-    /// Names of the input and output parameters.
+    /// Input and output parameter names, in signature order (the MOF's `WmiDataId` order). The
+    /// CIM type of each is read from the class at run time: the same method takes uint32 on one
+    /// firmware and uint64 on another (`SetGamingRgbKb` from WMI 2.86 on).
     #[must_use]
-    pub const fn params(self) -> (&'static str, &'static str) {
+    pub const fn arg_names(self) -> (&'static [&'static str], &'static [&'static str]) {
         match self {
-            Method::ApgeGetFunction | Method::ApgeSetFunction => ("uiInput", "uiOutput"),
-            _ => ("gmInput", "gmOutput"),
+            Method::ApgeGetFunction | Method::ApgeSetFunction => (&["uiInput"], &["uiOutput"]),
+            Method::GetBatteryHealthControlStatus => {
+                (&["uBatteryNo", "uFunctionQuery", "uReserved"], &["uFunctionList", "uReturn", "uFunctionStatus"])
+            }
+            Method::SetBatteryHealthControl => {
+                (&["uBatteryNo", "uFunctionMask", "uFunctionStatus", "uReservedIn"], &["uReturn", "uReservedOut"])
+            }
+            _ => (&["gmInput"], &["gmOutput"]),
         }
     }
 
-    /// CIM type of the input (`gmInput` / `uiInput`): uint64 for most setters, uint32 for getters
-    /// and `SetGamingRgbKb`.
+    /// Names of the first input and first output parameter (the single-value methods).
     #[must_use]
-    pub const fn input_is_u64(self) -> bool {
-        matches!(
-            self,
-            Method::SetGamingProfile
-                | Method::ApgeSetFunction
-                | Method::SetGamingLed
-                | Method::SetGamingFanBehavior
-                | Method::SetGamingFanSpeed
-                | Method::SetGamingMiscSetting
-        )
+    pub const fn params(self) -> (&'static str, &'static str) {
+        let (ins, outs) = self.arg_names();
+        (ins[0], outs[0])
     }
 
     /// Position in `0..COUNT`, for array-backed caches.
@@ -1245,8 +1276,15 @@ mod tests {
         Method::GetGamingKbBacklight,
         Method::SetGamingMiscSetting,
         Method::GetGamingMiscSetting,
+        Method::GetGamingFanTable,
+        Method::GetGamingLedBehavior,
+        Method::SetGamingLedBehavior,
+        Method::GetGamingLedColor,
+        Method::SetGamingLedColor,
         Method::ApgeGetFunction,
         Method::ApgeSetFunction,
+        Method::GetBatteryHealthControlStatus,
+        Method::SetBatteryHealthControl,
     ];
 
     #[test]
@@ -1256,15 +1294,25 @@ mod tests {
         }
         assert!(all_distinct(&METHODS.map(Method::name)));
         for m in METHODS {
-            let apge = matches!(m, Method::ApgeGetFunction | Method::ApgeSetFunction);
-            assert_eq!(m.class(), if apge { "APGeAction" } else { "AcerGamingFunction" });
-            assert_eq!(m.params(), if apge { ("uiInput", "uiOutput") } else { ("gmInput", "gmOutput") });
-            if m.name().starts_with("Get") {
-                assert!(!m.input_is_u64(), "{m:?}");
+            let class = match m {
+                Method::ApgeGetFunction | Method::ApgeSetFunction => "APGeAction",
+                Method::GetBatteryHealthControlStatus | Method::SetBatteryHealthControl => "BatteryControl",
+                _ => "AcerGamingFunction",
+            };
+            assert_eq!(m.class(), class, "{m:?}");
+            let (ins, outs) = m.arg_names();
+            assert_eq!(m.params(), (ins[0], outs[0]));
+            if class != "BatteryControl" {
+                assert_eq!((ins.len(), outs.len()), (1, 1), "{m:?}");
             }
         }
-        assert!(!Method::SetGamingRgbKb.input_is_u64());
-        assert_eq!(METHODS.iter().filter(|m| m.input_is_u64()).count(), 6);
+        assert_eq!(Method::ApgeGetFunction.params(), ("uiInput", "uiOutput"));
+        assert_eq!(Method::SetGamingRgbKb.params(), ("gmInput", "gmOutput"));
+        assert_eq!(
+            Method::GetBatteryHealthControlStatus.arg_names(),
+            (&["uBatteryNo", "uFunctionQuery", "uReserved"][..], &["uFunctionList", "uReturn", "uFunctionStatus"][..])
+        );
+        assert_eq!(Method::SetBatteryHealthControl.arg_names().0.len(), 4);
     }
 
     #[test]

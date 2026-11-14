@@ -3,7 +3,7 @@
 
 use crate::controller::{Backend, Capabilities, Controller};
 use crate::protocol::{
-    decode_fan_mode, fan_speed_id, format_sensor, kb_timeout_label, running_gpu_mode, usb_charge_label, GpuMode,
+    decode_fan_mode, fan_speed_id, format_sensor, kb_timeout_label, running_gpu_mode, usb_charge_label, Arg, GpuMode,
     Method, MiscSetting, COOLBOOST_GET, FAN_SLOTS, KB_TIMEOUT_GET, KB_ZONES, PROFILE_GET, USB_CHARGE_GET,
 };
 use crate::settings::Settings;
@@ -31,6 +31,13 @@ pub fn report<B: Backend>(hw: B) -> (String, B) {
         out,
         "fan slots: {:#07b}  zones: {:#06b}  turbo LED: {}  turbo flag: {}  GPU OC: {}  LCD overdrive: {}",
         caps.fan_slots, caps.zones, caps.turbo_led, caps.turbo_flag, caps.gpu_oc, caps.lcd_overdrive
+    );
+    let _ = writeln!(
+        out,
+        "gaming interface (SMBIOS 0xAC): {}  keyboard area: {:?}  entries: {:02X?}",
+        caps.smbios.version_text(),
+        caps.smbios.keyboard_area(),
+        caps.smbios.entries
     );
 
     let t1 = std::time::Instant::now();
@@ -103,6 +110,49 @@ pub fn report<B: Backend>(hw: B) -> (String, B) {
         let _ = writeln!(out, "kb backlight({input}): {hex:?}");
     }
     (out, ctl.hw)
+}
+
+/// The `--status` report plus an exhaustive read-only sweep of every method input the newer Acer
+/// apps use, so an unknown model's real capabilities can be decoded from one file. `product` and
+/// `bios` name the machine (empty when unknown). Only Get* methods are called; nothing is written
+/// to the firmware.
+pub fn detect<B: Backend>(hw: B, product: &str, bios: &str) -> (String, B) {
+    let (base, hw) = report(hw);
+    let mut out =
+        format!("detect report\nproduct: {product}\nBIOS: {bios}\n\n{base}\n--- feature sweep (read-only) ---\n");
+
+    // GetGamingMiscSetting 0..=23: known 1 Turbo, 2 GpuMode, 5 GpuOc, 6 BootAnimation; the newer
+    // apps also read 9 (GPU-switch support), 10 (operating-mode capability), 11 (current mode).
+    let _ = writeln!(out, "misc settings:");
+    for idx in 0..=23u64 {
+        let _ = writeln!(out, "  misc {idx:2}: {:?}", raw_hex(&hw, Method::GetGamingMiscSetting, idx));
+    }
+
+    // GetGamingLED 0..=8: known id 1 Turbo LED, id 4 light bar (SetGamingLED(0x4 | state<<32)).
+    let _ = writeln!(out, "gaming LEDs:");
+    for id in 0..=8u64 {
+        let _ = writeln!(out, "  LED {id}: {:?}", raw_hex(&hw, Method::GetGamingLed, id));
+    }
+
+    // APGeAction GetFunction inputs the apps use (0x_07 = operating mode / CoolBoost family,
+    // 0x_04 USB charge, 0x05 platform, 0x_107/0x307 DustDefender, 0xD02 Wi-Fi, 0x1002 CPU mode).
+    let _ = writeln!(out, "APGe GetFunction:");
+    for input in [0x01u64, 0x02, 0x03, 0x04, 0x05, 0x07, 0x0A, 0x107, 0x207, 0x307, 0xD02, 0x1002] {
+        let _ = writeln!(out, "  Get({input:#06x}): {:?}", raw_hex(&hw, Method::ApgeGetFunction, input));
+    }
+
+    // GetGamingFanTable (scalar output, layout not decoded): shows whether the firmware answers.
+    for input in [0u64, 1] {
+        let _ = writeln!(out, "fan table({input}): {:?}", raw_hex(&hw, Method::GetGamingFanTable, input));
+    }
+
+    // BatteryControl (charge limit, calibration): battery 1, query 1, two reserved bytes. The
+    // outputs are uFunctionList (bit 0 health mode, bit 1 calibration), uReturn[2], uFunctionStatus[5].
+    let battery =
+        hw.call_args(Method::GetBatteryHealthControlStatus, &[Arg::Int(1), Arg::Int(1), Arg::Bytes(vec![0, 0])]);
+    let _ = writeln!(out, "battery health control: {battery:?}");
+
+    (out, hw)
 }
 
 #[cfg(test)]
@@ -207,6 +257,37 @@ mod tests {
         assert!(text.contains("keyboard backlight timeout: supported false"));
         assert!(text.contains("Win key: supported true"));
         assert!(text.contains("CPU: 77 °C"));
+    }
+
+    #[test]
+    fn detect_adds_the_sweep_and_stays_read_only() {
+        let (text, hw) = super::detect(Mock::pt515(), "Predator PT515-51", "V1.13");
+        for section in [
+            "detect report",
+            "product: Predator PT515-51",
+            "BIOS: V1.13",
+            "--- feature sweep (read-only) ---",
+            "misc settings:",
+            "  misc  9: ",
+            "  misc 11: ",
+            "gaming LEDs:",
+            "  LED 4: ",
+            "APGe GetFunction:",
+            "  Get(0x0007): ",
+            "  Get(0x0d02): ",
+            "fan table(0): ",
+            "battery health control: ",
+            "gaming interface (SMBIOS 0xAC): 2.63  keyboard area: Some(3)",
+        ] {
+            assert!(text.contains(section), "missing {section:?} in\n{text}");
+        }
+        // The base report is still there.
+        assert!(text.contains("CPU: 77 °C"));
+        let calls = hw.take();
+        assert!(calls.iter().all(|(m, _)| m.name().starts_with("Get")), "{calls:?}");
+        let args_calls = hw.args_calls.borrow();
+        assert!(args_calls.iter().all(|(m, _)| m.name().starts_with("Get")), "{args_calls:?}");
+        assert_eq!(args_calls.len(), 1);
     }
 
     #[test]

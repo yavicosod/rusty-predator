@@ -1,5 +1,21 @@
 # Changelog
 
+## Unreleased
+
+- **Added:** a **Detect** button (and tray item "Detect features", and `--detect [FILE]` on the
+  command line) that writes an exhaustive read-only report of everything this laptop's firmware
+  answers — every misc setting, gaming LED, APGe function, the fan table and the full `--status`
+  output — to `%APPDATA%\RustyPredator\detect-<model>.txt`, then opens Explorer on it. It only
+  reads; it writes nothing to the firmware. The file is for bringing up support on a new model.
+  It also includes Acer's SMBIOS data (gaming-interface version, keyboard type) and the battery
+  charge-limit status.
+- **Changed:** the window shows only the features this laptop has. Controls for missing features
+  are hidden instead of greyed out, empty groups disappear, and the window sizes itself to fit.
+  The tray menu follows the same rules.
+- **Changed:** every firmware call now sends its value in the type the BIOS declares for it,
+  read from the WMI class at run time. Newer Acer firmware changed some of these types, which made
+  those calls fail.
+
 ## 0.2.3 (2026-11-07)
 
 - **Security:** the start-at-logon and PredatorSense button setups now copy the program to

@@ -1,14 +1,18 @@
-//! COM/WMI access to the BIOS interface in `ROOT\WMI`: method calls on `AcerGamingFunction`
-//! and `APGeAction` (`Wmi`, the app's `Backend`) and `APGeEvent` notifications (`EventStream`).
+//! COM/WMI access to the BIOS interface in `ROOT\WMI`: method calls on `AcerGamingFunction`,
+//! `APGeAction` and `BatteryControl` (`Wmi`, the app's `Backend`), the raw SMBIOS tables, and
+//! `APGeEvent` notifications (`EventStream`).
 //!
-//! Each call fills the method's input-parameter object with one value (`protocol::Method`
-//! says which name and CIM type), runs `ExecMethod` on the class's single instance and reads
-//! one output property. The connection is re-established once when the WMI service went away.
+//! Each call fills the method's input-parameter object (`protocol::Method::arg_names` gives the
+//! names), converting every value to the CIM type the class declares for it, runs `ExecMethod`
+//! on the class's single instance and reads the output properties. The CIM types come from the
+//! class at run time because they differ between firmware versions. The connection is
+//! re-established once when the WMI service went away.
 
 use crate::controller::{Backend, Error, Result};
-use crate::protocol::Method;
+use crate::protocol::{Arg, Method};
 use std::cell::RefCell;
 use std::mem::ManuallyDrop;
+use std::rc::Rc;
 use windows::core::{BSTR, HSTRING, PCWSTR};
 use windows::Win32::System::Com::{
     CoCreateInstance, CoInitializeSecurity, CoSetProxyBlanket, CLSCTX_INPROC_SERVER, EOAC_NONE, RPC_C_AUTHN_LEVEL_CALL,
@@ -20,8 +24,8 @@ use windows::Win32::System::Ole::{
 };
 use windows::Win32::System::Rpc::{RPC_C_AUTHN_WINNT, RPC_C_AUTHZ_NONE};
 use windows::Win32::System::Variant::{
-    VariantClear, VARENUM, VARIANT, VARIANT_0_0_0, VT_ARRAY, VT_BSTR, VT_I2, VT_I4, VT_I8, VT_INT, VT_TYPEMASK, VT_UI1,
-    VT_UI2, VT_UI4, VT_UI8, VT_UINT, VT_VARIANT,
+    VariantClear, VARENUM, VARIANT, VARIANT_0_0_0, VT_ARRAY, VT_BSTR, VT_I1, VT_I2, VT_I4, VT_I8, VT_INT, VT_TYPEMASK,
+    VT_UI1, VT_UI2, VT_UI4, VT_UI8, VT_UINT, VT_VARIANT,
 };
 use windows::Win32::System::Wmi::{
     IEnumWbemClassObject, IWbemClassObject, IWbemLocator, IWbemServices, WbemLocator, WBEM_FLAG_FORWARD_ONLY,
@@ -95,17 +99,45 @@ impl Var {
     /// Integer value of a uint32 (`VT_I4`) or uint64 (`VT_BSTR`) property; other integer types are
     /// accepted too.
     fn as_u64(&self) -> Option<u64> {
+        variant_u64(&self.0)
+    }
+
+    /// Elements of an integer array property: uint8/16/32/64 (uint64 arrive as strings) or an
+    /// array of VARIANTs.
+    fn as_u64s(&self) -> Option<Vec<u64>> {
         unsafe {
-            let u = &self.0.Anonymous.Anonymous.Anonymous;
-            match self.vt() {
-                VT_I4 | VT_INT => Some(u64::from(u.lVal.cast_unsigned())),
-                VT_UI4 | VT_UINT => Some(u64::from(u.ulVal)),
-                VT_I8 | VT_UI8 => Some(u.ullVal),
-                VT_UI1 => Some(u64::from(u.bVal)),
-                VT_I2 | VT_UI2 => Some(u64::from(u.uiVal)),
-                VT_BSTR => u.bstrVal.to_string().trim().parse().ok(),
-                _ => None,
+            if self.vt().0 & VT_ARRAY.0 == 0 {
+                return None;
             }
+            let sa = self.0.Anonymous.Anonymous.Anonymous.parray;
+            if sa.is_null() || SafeArrayGetDim(sa) != 1 {
+                return None;
+            }
+            let lo = SafeArrayGetLBound(sa, 1).ok()?;
+            let hi = SafeArrayGetUBound(sa, 1).ok()?;
+            let len = usize::try_from(hi - lo + 1).unwrap_or(0);
+            let mut p = std::ptr::null_mut();
+            SafeArrayAccessData(sa, &raw mut p).ok()?;
+            let out = match VARENUM(self.vt().0 & VT_TYPEMASK.0) {
+                VT_UI1 | VT_I1 => {
+                    Some(std::slice::from_raw_parts(p as *const u8, len).iter().map(|&v| u64::from(v)).collect())
+                }
+                VT_UI2 | VT_I2 => {
+                    Some(std::slice::from_raw_parts(p as *const u16, len).iter().map(|&v| u64::from(v)).collect())
+                }
+                VT_UI4 | VT_I4 | VT_UINT | VT_INT => {
+                    Some(std::slice::from_raw_parts(p as *const u32, len).iter().map(|&v| u64::from(v)).collect())
+                }
+                VT_UI8 | VT_I8 => Some(std::slice::from_raw_parts(p as *const u64, len).to_vec()),
+                VT_BSTR => std::slice::from_raw_parts(p as *const BSTR, len)
+                    .iter()
+                    .map(|s| s.to_string().trim().parse().ok())
+                    .collect(),
+                VT_VARIANT => std::slice::from_raw_parts(p as *const VARIANT, len).iter().map(variant_u64).collect(),
+                _ => None,
+            };
+            let _ = SafeArrayUnaccessData(sa);
+            out
         }
     }
 
@@ -150,6 +182,57 @@ impl Drop for Var {
         unsafe {
             let _ = VariantClear(&raw mut self.0);
         }
+    }
+}
+
+/// Integer value of a VARIANT holding an integer or a decimal string (how WMI passes uint64).
+fn variant_u64(v: &VARIANT) -> Option<u64> {
+    unsafe {
+        let u = &v.Anonymous.Anonymous.Anonymous;
+        match v.Anonymous.Anonymous.vt {
+            VT_I4 | VT_INT => Some(u64::from(u.lVal.cast_unsigned())),
+            VT_UI4 | VT_UINT => Some(u64::from(u.ulVal)),
+            VT_I8 | VT_UI8 => Some(u.ullVal),
+            VT_UI1 => Some(u64::from(u.bVal)),
+            VT_I2 | VT_UI2 => Some(u64::from(u.uiVal)),
+            VT_BSTR => u.bstrVal.to_string().trim().parse().ok(),
+            _ => None,
+        }
+    }
+}
+
+/// `CIMTYPE` values (wbemcli.h) of the parameters the Acer classes declare.
+const CIM_SINT16: i32 = 2;
+const CIM_SINT32: i32 = 3;
+const CIM_SINT8: i32 = 16;
+const CIM_UINT8: i32 = 17;
+const CIM_UINT16: i32 = 18;
+const CIM_UINT32: i32 = 19;
+const CIM_SINT64: i32 = 20;
+const CIM_UINT64: i32 = 21;
+const CIM_FLAG_ARRAY: i32 = 0x2000;
+
+/// `arg` as the VARIANT WMI expects for a parameter of CIM type `cim` ("Mapping CIM types to
+/// automation types"): uint8 is `VT_UI1`, uint16/uint32 `VT_I4`, uint64 a decimal string, and
+/// uint8[] a `VT_UI1` SAFEARRAY. A value too wide for the parameter is refused, not truncated.
+fn arg_var(cim: i32, arg: &Arg) -> Result<Var> {
+    let base = cim & !CIM_FLAG_ARRAY;
+    match (cim & CIM_FLAG_ARRAY != 0, arg) {
+        (false, Arg::Int(n)) => match base {
+            CIM_UINT8 | CIM_SINT8 => {
+                let b = u8::try_from(*n).map_err(|_| Error::Range("8-bit input"))?;
+                Ok(Var::with(VT_UI1, |u| u.bVal = b))
+            }
+            CIM_UINT16 | CIM_SINT16 => {
+                let w = u16::try_from(*n).map_err(|_| Error::Range("16-bit input"))?;
+                Var::u32_arg(u64::from(w))
+            }
+            CIM_UINT32 | CIM_SINT32 => Var::u32_arg(*n),
+            CIM_UINT64 | CIM_SINT64 => Ok(Var::u64_str(*n)),
+            _ => Err(Error::Wmi(format!("unsupported parameter type {cim}"))),
+        },
+        (true, Arg::Bytes(b)) if base == CIM_UINT8 || base == CIM_SINT8 => Var::bytes(b),
+        _ => Err(Error::Wmi(format!("argument does not match parameter type {cim:#x}"))),
     }
 }
 
@@ -249,12 +332,15 @@ struct Conn {
     svc: IWbemServices,
     /// `AcerGamingFunction`, located at connect time (its absence means "not supported").
     gaming: Target,
-    /// `APGeAction`, located on first use (absent on some models). The outcome, failure
-    /// included, is cached for the life of the connection.
-    apge: RefCell<Option<std::result::Result<std::rc::Rc<Target>, Error>>>,
+    /// Other classes (`APGeAction`, `BatteryControl`), each located on first use (absent on some
+    /// models). Each outcome, failure included, is cached per class for the life of the connection.
+    others: RefCell<Vec<(&'static str, Located)>>,
     /// Input-parameter signature of each method, fetched on first use.
     in_sigs: RefCell<[Option<IWbemClassObject>; Method::COUNT]>,
 }
+
+/// Outcome of locating a class's instance, cached per class.
+type Located = std::result::Result<Rc<Target>, Error>;
 
 /// The firmware over WMI. Single-threaded (COM objects of the creating apartment).
 pub struct Wmi {
@@ -272,14 +358,14 @@ impl Wmi {
         Ok(Wmi { conn: RefCell::new(Conn::connect()?) })
     }
 
-    /// Run a method; on a disconnect error, reconnect and retry once.
-    fn exec(&self, m: Method, input: &Var) -> Result<Var> {
-        let first = self.conn.borrow().exec(m, input);
+    /// Run `f` on the connection; on a disconnect error, reconnect and retry once.
+    fn with_conn<T>(&self, f: impl Fn(&Conn) -> Result<T>) -> Result<T> {
+        let first = f(&self.conn.borrow());
         match first {
             Err(e) if is_disconnect(&e) => {
                 let fresh = Conn::connect()?;
                 *self.conn.borrow_mut() = fresh;
-                self.conn.borrow().exec(m, input)
+                f(&self.conn.borrow())
             }
             r => r,
         }
@@ -290,19 +376,24 @@ impl Conn {
     fn connect() -> Result<Conn> {
         let svc = connect_ns("ROOT\\WMI")?;
         let gaming = Target::find(&svc, "AcerGamingFunction")?;
-        Ok(Conn { svc, gaming, apge: RefCell::new(None), in_sigs: RefCell::new(Default::default()) })
+        Ok(Conn { svc, gaming, others: RefCell::new(Vec::new()), in_sigs: RefCell::new(Default::default()) })
     }
 
-    /// The class/instance a method belongs to.
+    /// The class/instance a method belongs to. No borrow is held across the WMI query.
     fn with_target<T>(&self, m: Method, f: impl FnOnce(&Target) -> Result<T>) -> Result<T> {
-        if m.class() == "AcerGamingFunction" {
+        let class = m.class();
+        if class == "AcerGamingFunction" {
             return f(&self.gaming);
         }
-        let t = {
-            let mut slot = self.apge.borrow_mut();
-            slot.get_or_insert_with(|| Target::find(&self.svc, m.class()).map(std::rc::Rc::new)).clone()?
-        };
-        f(&t)
+        let cached = self.others.borrow().iter().find(|(c, _)| *c == class).map(|(_, r)| r.clone());
+        let target = if let Some(r) = cached {
+            r
+        } else {
+            let r = Target::find(&self.svc, class).map(Rc::new);
+            self.others.borrow_mut().push((class, r.clone()));
+            r
+        }?;
+        f(&target)
     }
 
     /// A fresh, empty input-parameter object for `m`.
@@ -320,11 +411,27 @@ impl Conn {
         unsafe { slot.as_ref().unwrap().SpawnInstance(0) }.map_err(Error::from)
     }
 
-    /// Call `m` with `input` as its single input parameter; returns its output parameter.
-    fn exec(&self, m: Method, input: &Var) -> Result<Var> {
-        let (in_name, out_name) = m.params();
+    /// Put `arg` into input parameter `name`, converted to the parameter's declared CIM type.
+    fn put_arg(params: &IWbemClassObject, name: &str, arg: &Arg) -> Result<()> {
+        let name = HSTRING::from(name);
+        let mut current = Var::empty();
+        let mut cim = 0i32;
+        unsafe { params.Get(&name, 0, &raw mut current.0, Some(&raw mut cim), None) }?;
+        let v = arg_var(cim, arg)?;
+        unsafe { params.Put(&name, 0, &raw const v.0, 0) }?;
+        Ok(())
+    }
+
+    /// Run `m` with its inputs `args` (in `Method::arg_names` order); returns the output object.
+    fn exec_obj(&self, m: Method, args: &[Arg]) -> Result<IWbemClassObject> {
+        let (in_names, _) = m.arg_names();
+        if in_names.len() != args.len() {
+            return Err(Error::Range("argument count"));
+        }
         let params = self.in_params(m)?;
-        unsafe { params.Put(&HSTRING::from(in_name), 0, &raw const input.0, 0) }?;
+        for (name, arg) in in_names.iter().zip(args) {
+            Self::put_arg(&params, name, arg)?;
+        }
         let mut out = None;
         let method = BSTR::from(m.name());
         self.with_target(m, |t| {
@@ -332,8 +439,46 @@ impl Conn {
             unsafe { self.svc.ExecMethod(&t.path, &method, flags, None, &params, Some(&raw mut out), None) }
                 .map_err(Error::from)
         })?;
-        let out = out.ok_or_else(|| Error::Wmi(format!("{} returned nothing", m.name())))?;
-        get_prop(&out, out_name)
+        out.ok_or_else(|| Error::Wmi(format!("{} returned nothing", m.name())))
+    }
+
+    /// Call `m` with one input; returns its (first) output parameter.
+    fn exec(&self, m: Method, input: &Arg) -> Result<Var> {
+        let out = self.exec_obj(m, std::slice::from_ref(input))?;
+        get_prop(&out, m.params().1)
+    }
+
+    /// Call `m` with several inputs; returns every output parameter as integers.
+    fn exec_args(&self, m: Method, args: &[Arg]) -> Result<Vec<Vec<u64>>> {
+        let out = self.exec_obj(m, args)?;
+        m.arg_names()
+            .1
+            .iter()
+            .map(|name| {
+                let v = get_prop(&out, name)?;
+                let values = if v.vt().0 & VT_ARRAY.0 != 0 { v.as_u64s() } else { v.as_u64().map(|n| vec![n]) };
+                values.ok_or_else(|| unexpected_output(m, &v))
+            })
+            .collect()
+    }
+
+    /// `MSSMBios_RawSMBiosTables.SMBiosData`: every SMBIOS structure, back to back.
+    fn smbios(&self) -> Result<Vec<u8>> {
+        unsafe {
+            let en = self.svc.ExecQuery(
+                &BSTR::from("WQL"),
+                &BSTR::from("SELECT SMBiosData FROM MSSMBios_RawSMBiosTables"),
+                WBEM_FLAG_FORWARD_ONLY | WBEM_FLAG_RETURN_IMMEDIATELY,
+                None,
+            )?;
+            let mut objs = [None];
+            let mut got = 0u32;
+            en.Next(WBEM_INFINITE, &mut objs, &raw mut got).ok()?;
+            let (1, Some(o)) = (got, objs[0].take()) else {
+                return Err(Error::Wmi("no SMBIOS tables".into()));
+            };
+            get_prop(&o, "SMBiosData")?.as_bytes().ok_or_else(|| Error::Wmi("SMBiosData is not a byte array".into()))
+        }
     }
 }
 
@@ -344,19 +489,26 @@ fn unexpected_output(m: Method, out: &Var) -> Error {
 
 impl Backend for Wmi {
     fn call(&self, m: Method, input: u64) -> Result<u64> {
-        let v = if m.input_is_u64() { Var::u64_str(input) } else { Var::u32_arg(input)? };
-        let out = self.exec(m, &v)?;
+        let out = self.with_conn(|c| c.exec(m, &Arg::Int(input)))?;
         out.as_u64().ok_or_else(|| unexpected_output(m, &out))
     }
 
     fn call_bytes(&self, m: Method, input: &[u8]) -> Result<u64> {
-        let out = self.exec(m, &Var::bytes(input)?)?;
+        let out = self.with_conn(|c| c.exec(m, &Arg::Bytes(input.to_vec())))?;
         out.as_u64().ok_or_else(|| unexpected_output(m, &out))
     }
 
     fn get_bytes(&self, m: Method, input: u64) -> Result<Vec<u8>> {
-        let out = self.exec(m, &Var::u32_arg(input)?)?;
+        let out = self.with_conn(|c| c.exec(m, &Arg::Int(input)))?;
         out.as_bytes().ok_or_else(|| unexpected_output(m, &out))
+    }
+
+    fn call_args(&self, m: Method, args: &[Arg]) -> Result<Vec<Vec<u64>>> {
+        self.with_conn(|c| c.exec_args(m, args))
+    }
+
+    fn smbios(&self) -> Result<Vec<u8>> {
+        self.with_conn(Conn::smbios)
     }
 }
 
@@ -598,6 +750,54 @@ mod tests {
         assert_eq!(matrix.as_bytes(), None);
         let null = Var::with(VARENUM(VT_ARRAY.0 | VT_UI1.0), |u| u.parray = std::ptr::null_mut());
         assert_eq!(null.as_bytes(), None);
+    }
+
+    #[test]
+    fn arguments_follow_the_declared_cim_type() {
+        // uint8 -> VT_UI1, uint16/uint32 -> VT_I4, uint64 -> decimal string, uint8[] -> UI1 array.
+        let v = arg_var(CIM_UINT8, &Arg::Int(0xFF)).unwrap();
+        assert_eq!((v.vt(), v.as_u64()), (VT_UI1, Some(0xFF)));
+        assert_eq!(arg_var(CIM_UINT8, &Arg::Int(0x100)).err(), Some(Error::Range("8-bit input")));
+        let v = arg_var(CIM_UINT16, &Arg::Int(0xFFFF)).unwrap();
+        assert_eq!((v.vt(), v.as_u64()), (VT_I4, Some(0xFFFF)));
+        assert_eq!(arg_var(CIM_UINT16, &Arg::Int(0x1_0000)).err(), Some(Error::Range("16-bit input")));
+        let v = arg_var(CIM_UINT32, &Arg::Int(u64::from(u32::MAX))).unwrap();
+        assert_eq!((v.vt(), v.as_u64()), (VT_I4, Some(u64::from(u32::MAX))));
+        assert_eq!(arg_var(CIM_UINT32, &Arg::Int(1 << 32)).err(), Some(Error::Range("32-bit input")));
+        let v = arg_var(CIM_UINT64, &Arg::Int(u64::MAX)).unwrap();
+        assert_eq!((v.vt(), v.as_u64()), (VT_BSTR, Some(u64::MAX)));
+        let v = arg_var(CIM_UINT8 | CIM_FLAG_ARRAY, &Arg::Bytes(vec![0, 0])).unwrap();
+        assert_eq!(v.as_bytes(), Some(vec![0, 0]));
+        // Mismatches are refused, never guessed.
+        assert!(arg_var(CIM_UINT8 | CIM_FLAG_ARRAY, &Arg::Int(1)).is_err());
+        assert!(arg_var(CIM_UINT32, &Arg::Bytes(vec![1])).is_err());
+        assert!(arg_var(CIM_UINT32 | CIM_FLAG_ARRAY, &Arg::Bytes(vec![1])).is_err());
+        assert!(arg_var(8 /* CIM_STRING */, &Arg::Int(1)).is_err());
+    }
+
+    #[test]
+    fn integer_arrays_read_as_u64s() {
+        let bytes = Var::bytes(&[1, 2, 0xFF]).unwrap();
+        assert_eq!(bytes.as_u64s(), Some(vec![1, 2, 0xFF]));
+        let words = unsafe {
+            let sa = SafeArrayCreateVector(VT_I4, 0, 2);
+            for (idx, v) in (0i32..).zip([7i32, -1]) {
+                SafeArrayPutElement(sa, &raw const idx, std::ptr::from_ref(&v).cast()).unwrap();
+            }
+            array(VT_I4, sa)
+        };
+        assert_eq!(words.as_u64s(), Some(vec![7, 0xFFFF_FFFF]));
+        let variants = unsafe {
+            let sa = SafeArrayCreateVector(VT_VARIANT, 0, 2);
+            for (idx, b) in (0i32..).zip([3u8, 4]) {
+                let elem = Var::with(VT_UI1, |u| u.bVal = b);
+                SafeArrayPutElement(sa, &raw const idx, (&raw const elem.0).cast()).unwrap();
+            }
+            array(VT_VARIANT, sa)
+        };
+        assert_eq!(variants.as_u64s(), Some(vec![3, 4]));
+        assert_eq!(Var::i4(5).as_u64s(), None);
+        assert_eq!(Var::bytes(&[]).unwrap().as_u64s(), Some(vec![]));
     }
 
     #[test]

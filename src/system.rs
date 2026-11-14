@@ -19,7 +19,7 @@ use windows::Win32::Security::{
 use windows::Win32::System::Power::{GetSystemPowerStatus, SYSTEM_POWER_STATUS};
 use windows::Win32::System::Registry::{
     RegCloseKey, RegCreateKeyExW, RegGetValueW, RegSetValueExW, HKEY, HKEY_LOCAL_MACHINE, KEY_SET_VALUE, REG_DWORD,
-    REG_OPTION_VOLATILE, RRF_RT_REG_DWORD,
+    REG_OPTION_VOLATILE, RRF_RT_REG_DWORD, RRF_RT_REG_SZ,
 };
 use windows::Win32::System::SystemInformation::GetSystemDirectoryW;
 use windows::Win32::System::Threading::{GetCurrentProcess, OpenProcessToken};
@@ -180,6 +180,41 @@ fn read_dword(root: HKEY, subkey: PCWSTR, name: PCWSTR) -> Option<u32> {
         RegGetValueW(root, subkey, name, RRF_RT_REG_DWORD, None, Some((&raw mut v).cast()), Some(&raw mut size))
     };
     (r == ERROR_SUCCESS).then_some(v)
+}
+
+/// A `REG_SZ` value as a `String`, or `None` if it is missing or not a string.
+fn read_string(root: HKEY, subkey: PCWSTR, name: PCWSTR) -> Option<String> {
+    // Ask for the size first, then read into a UTF-16 buffer (RegGetValueW null-terminates).
+    let mut size = 0u32;
+    unsafe {
+        if RegGetValueW(root, subkey, name, RRF_RT_REG_SZ, None, None, Some(&raw mut size)) != ERROR_SUCCESS || size < 2
+        {
+            return None;
+        }
+        let mut buf = vec![0u16; size as usize / 2];
+        let mut got = size;
+        if RegGetValueW(root, subkey, name, RRF_RT_REG_SZ, None, Some(buf.as_mut_ptr().cast()), Some(&raw mut got))
+            != ERROR_SUCCESS
+        {
+            return None;
+        }
+        let end = buf.iter().position(|&c| c == 0).unwrap_or(buf.len());
+        Some(String::from_utf16_lossy(&buf[..end]))
+    }
+}
+
+/// The laptop's product name and BIOS version from `HKLM\HARDWARE\DESCRIPTION\System\BIOS`
+/// (what the detect report names the machine by). Either part is empty when the value is missing.
+#[must_use]
+pub fn firmware_ids() -> (String, String) {
+    let key = w!("HARDWARE\\DESCRIPTION\\System\\BIOS");
+    let get = |name| read_string(HKEY_LOCAL_MACHINE, key, name).unwrap_or_default();
+    (get(w!("SystemProductName")), get(w!("BIOSVersion")))
+}
+
+/// Open Explorer with `path` selected (to show the user a file the app just wrote). Best effort.
+pub fn reveal_in_explorer(path: &std::path::Path) {
+    let _ = Command::new(system32_exe("explorer.exe")).arg(format!("/select,{}", path.display())).spawn();
 }
 
 #[cfg(test)]
