@@ -1,0 +1,130 @@
+# Sunrex 05AF:767A,767D  zone "Keyboard_US_767"  (SunrexUSBKeyboard.dll, PredatorSense 5.2.109)
+# names: const char*[126] @0x1800112e0, used by SetupZones FUN_180009040 (loop i<0x7e)
+# slot : int32[126] @0x180013020, used by DeviceUpdateLEDs @0x18000ba90: report buffer[4*slot]=0,[4*slot+1..3]=R,G,B; -1 = not sent
+# columns: led_index slot name   ("." = Unused)
+0 5 Left Control
+1 4 Left Shift
+2 3 Caps Lock
+3 2 Tab
+4 1 `
+5 0 Escape
+6 11 Left Fn
+7 -1 045
+8 -1 .
+9 8 Q
+10 7 1
+11 6 F1
+12 17 Left Windows
+13 16 Z
+14 15 A
+15 -1 .
+16 13 2
+17 12 F2
+18 -1 .
+19 -1 .
+20 21 S
+21 20 W
+22 19 3
+23 18 F3
+24 29 Left Alt
+25 28 X
+26 27 D
+27 26 E
+28 25 4
+29 24 F4
+30 -1 .
+31 34 C
+32 33 F
+33 32 R
+34 -1 .
+35 30 F5
+36 -1 .
+37 40 V
+38 39 G
+39 38 T
+40 37 5
+41 36 F6
+42 47 Space
+43 46 B
+44 -1 .
+45 44 Y
+46 43 6
+47 42 F7
+48 -1 .
+49 52 N
+50 51 H
+51 50 U
+52 49 7
+53 48 F8
+54 -1 .
+55 58 M
+56 57 J
+57 -1 .
+58 55 8
+59 54 F9
+60 -1 .
+61 -1 .
+62 63 K
+63 62 I
+64 61 9
+65 60 F10
+66 71 Right Alt
+67 70 ,
+68 69 L
+69 68 O
+70 67 0
+71 66 F11
+72 77 Right Control
+73 76 .
+74 75 ;
+75 74 P
+76 73 -
+77 72 F12
+78 83 Left Arrow
+79 82 /
+80 81 '
+81 80 [
+82 -1 .
+83 78 PredatorSense
+84 -1 .
+85 -1 .
+86 -1 .
+87 86 ]
+88 85 =
+89 84 Insert
+90 95 Down Arrow
+91 94 Up Arrow
+92 -1 042
+93 -1 .
+94 -1 .
+95 90 Delete
+96 101 Right Arrow
+97 100 Right Shift
+98 99 Enter
+99 98 \ (ANSI)
+100 97 Backspace
+101 96 Power
+102 -1 .
+103 -1 .
+104 -1 .
+105 -1 .
+106 -1 .
+107 -1 .
+108 -1 .
+109 -1 .
+110 -1 .
+111 -1 .
+112 -1 .
+113 -1 .
+114 -1 .
+115 -1 .
+116 -1 .
+117 -1 .
+118 -1 .
+119 -1 .
+120 -1 .
+121 -1 .
+122 -1 .
+123 -1 .
+124 -1 .
+125 -1 .

@@ -44,7 +44,7 @@ fn status_mode(out: Option<&str>) -> i32 {
 fn detect_mode(out: Option<&str>) -> i32 {
     let (product, bios) = rusty_predator::system::firmware_ids();
     let text = match wmi::Wmi::connect() {
-        Ok(w) => status_report::detect(w, &product, &bios).0,
+        Ok(w) => status_report::detect(w, &product, &bios, &rusty_predator::hid::bus::list()).0,
         Err(e) => format!("error: {e}\n"),
     };
     write_report(out, &text)

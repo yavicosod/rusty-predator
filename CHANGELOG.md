@@ -21,6 +21,13 @@
   firmware has them. Their encodings come from Acer's own software and an independent tool but
   were never tested on such a laptop, so changing them needs **Experimental features** (in
   System), which is off by default.
+- **Added, for 2023+ laptops with HID lighting:** a **Lighting** section for the lighting devices
+  Acer connects over USB HID instead of the BIOS: per-key keyboards (Chicony and Sunrex), Darfon
+  logo / light bar / InfiniteRing lights, and the embedded controller's zoned lighting (KYD100).
+  Each light gets an effect and a colour. Per-key keyboards also get a **Per-key** window with a
+  button per key, laid out from Acer's own key tables, plus Fill all and Apply. Like the firmware
+  features above, changing them needs **Experimental features**. The Detect report now also lists
+  the HID collections it finds.
 - **Fixed:** on laptops whose firmware reports no fan duty (Compal and Quanta boards), a Custom
   fan speed is now sent as the plain percentage those firmwares expect, not through the
   PT515-51's calibration. A laptop whose GPU switch is set to Automatic no longer loses the GPU

@@ -451,7 +451,10 @@ impl<B: Backend> Controller<B> {
     }
 
     /// Fail unless the user turned on Experimental features (see `Error::Experimental`).
-    fn require_experimental(&self, what: &'static str) -> Result<()> {
+    ///
+    /// # Errors
+    /// `Error::Experimental(what)` while `Settings::experimental` is off.
+    pub fn require_experimental(&self, what: &'static str) -> Result<()> {
         if self.settings.experimental {
             Ok(())
         } else {

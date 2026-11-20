@@ -2,6 +2,7 @@
 //! words behind it), for bug reports and checking a new model. Only Get* methods are called.
 
 use crate::controller::{Backend, Capabilities, Controller};
+use crate::hid;
 use crate::protocol::{
     decode_fan_mode, fan_speed_id, format_sensor, kb_timeout_label, running_gpu_mode, usb_charge_label, Arg, GpuMode,
     Method, MiscSetting, COOLBOOST_GET, FAN_SLOTS, KB_TIMEOUT_GET, KB_ZONES, PROFILE_GET, USB_CHARGE_GET,
@@ -133,8 +134,8 @@ pub fn report<B: Backend>(hw: B) -> (String, B) {
 /// The `--status` report plus an exhaustive read-only sweep of every method input the newer Acer
 /// apps use, so an unknown model's real capabilities can be decoded from one file. `product` and
 /// `bios` name the machine (empty when unknown). Only Get* methods are called; nothing is written
-/// to the firmware.
-pub fn detect<B: Backend>(hw: B, product: &str, bios: &str) -> (String, B) {
+/// to the firmware. `hid` is the machine's HID collection list (`hid::bus::list`).
+pub fn detect<B: Backend>(hw: B, product: &str, bios: &str, hid: &[hid::Info]) -> (String, B) {
     let (base, hw) = report(hw);
     let mut out =
         format!("detect report\nproduct: {product}\nBIOS: {bios}\n\n{base}\n--- feature sweep (read-only) ---\n");
@@ -169,6 +170,24 @@ pub fn detect<B: Backend>(hw: B, product: &str, bios: &str) -> (String, B) {
     let battery =
         hw.call_args(Method::GetBatteryHealthControlStatus, &[Arg::Int(1), Arg::Int(1), Arg::Bytes(vec![0, 0])]);
     let _ = writeln!(out, "battery health control: {battery:?}");
+
+    // HID: Acer's lighting collections, then every vendor-defined collection (usage page
+    // 0xFF00 and up) for bringing up devices this app doesn't know yet.
+    let _ = writeln!(
+        out,
+        "
+--- HID (read-only) ---"
+    );
+    for (info, kind) in hid::lighting_devices(hid) {
+        let _ = writeln!(out, "lighting: {kind:?}  {:04X}:{:04X} page {:04X}", info.vid, info.pid, info.usage_page);
+    }
+    for i in hid.iter().filter(|i| i.usage_page >= 0xFF00) {
+        let _ = writeln!(
+            out,
+            "vendor collection {:04X}:{:04X} page {:04X} usage {:04X} feature {} output {}",
+            i.vid, i.pid, i.usage_page, i.usage, i.feature_len, i.output_len
+        );
+    }
 
     (out, hw)
 }
@@ -279,7 +298,7 @@ mod tests {
 
     #[test]
     fn detect_adds_the_sweep_and_stays_read_only() {
-        let (text, hw) = super::detect(Mock::pt515(), "Predator PT515-51", "V1.13");
+        let (text, hw) = super::detect(Mock::pt515(), "Predator PT515-51", "V1.13", &[]);
         for section in [
             "detect report",
             "product: Predator PT515-51",

@@ -14,6 +14,7 @@
 
 use crate::controller::{Capabilities, Controller, Error, TurboButton};
 use crate::eco_limits::WindowsEcoLimiter;
+use crate::hid;
 use crate::protocol::{
     decode_event, format_sensor, is_predator_key, kb_timeout_label, next_gpu_mode, running_gpu_mode, usb_charge_label,
     Direction, FanGroup, FanMode, GpuMode, GpuOc, HwEvent, KbBacklight, KbEffect, LogoEffect, Rgb, Sensor,
@@ -59,13 +60,13 @@ use windows::Win32::UI::Shell::{
 use windows::Win32::UI::WindowsAndMessaging::{
     AdjustWindowRectEx, AllowSetForegroundWindow, AppendMenuW, BringWindowToTop, CreateIconIndirect, CreatePopupMenu,
     CreateWindowExW, DefWindowProcW, DestroyIcon, DestroyMenu, DestroyWindow, DispatchMessageW, FindWindowW,
-    GetCursorPos, GetDlgCtrlID, GetDlgItem, GetForegroundWindow, GetMessageW, GetWindowLongPtrW, GetWindowTextW,
-    GetWindowThreadProcessId, IsDialogMessageW, IsIconic, IsWindow, IsWindowVisible, KillTimer, LoadCursorW,
-    MessageBoxW, PostMessageW, PostQuitMessage, RegisterClassExW, RegisterWindowMessageW, SendMessageW,
+    GetCursorPos, GetDlgCtrlID, GetDlgItem, GetForegroundWindow, GetMessageW, GetWindow, GetWindowLongPtrW,
+    GetWindowTextW, GetWindowThreadProcessId, IsDialogMessageW, IsIconic, IsWindow, IsWindowVisible, KillTimer,
+    LoadCursorW, MessageBoxW, PostMessageW, PostQuitMessage, RegisterClassExW, RegisterWindowMessageW, SendMessageW,
     SetForegroundWindow, SetTimer, SetWindowLongPtrW, SetWindowPos, SetWindowTextW, ShowWindow, SwitchToThisWindow,
-    SystemParametersInfoW, TrackPopupMenu, TranslateMessage, ASFW_ANY, CW_USEDEFAULT, GWLP_USERDATA, HICON, HMENU,
-    ICONINFO, IDC_ARROW, IDNO, IDYES, MB_DEFBUTTON2, MB_ICONERROR, MB_ICONQUESTION, MB_OK, MB_YESNOCANCEL, MF_CHECKED,
-    MF_SEPARATOR, MF_STRING, MF_UNCHECKED, MSG, NONCLIENTMETRICSW, RI_KEY_BREAK, RI_KEY_E0, SIZE_MINIMIZED,
+    SystemParametersInfoW, TrackPopupMenu, TranslateMessage, ASFW_ANY, CW_USEDEFAULT, GWLP_USERDATA, GW_OWNER, HICON,
+    HMENU, ICONINFO, IDC_ARROW, IDNO, IDYES, MB_DEFBUTTON2, MB_ICONERROR, MB_ICONQUESTION, MB_OK, MB_YESNOCANCEL,
+    MF_CHECKED, MF_SEPARATOR, MF_STRING, MF_UNCHECKED, MSG, NONCLIENTMETRICSW, RI_KEY_BREAK, RI_KEY_E0, SIZE_MINIMIZED,
     SIZE_RESTORED, SPI_GETNONCLIENTMETRICS, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOZORDER, SW_HIDE, SW_SHOWNORMAL,
     SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS, TPM_RIGHTBUTTON, WINDOW_EX_STYLE, WINDOW_STYLE, WM_APP, WM_APPCOMMAND,
     WM_CLOSE, WM_COMMAND, WM_CONTEXTMENU, WM_CTLCOLORSTATIC, WM_DESTROY, WM_DRAWITEM, WM_ENDSESSION, WM_HSCROLL,
@@ -202,6 +203,13 @@ struct App {
     /// running one unless it was switched since Windows started; `None` without a GPU mode switch).
     gpu_mode_running: GpuMode,
     gpu_mode_next: Option<GpuMode>,
+    /// Acer HID lights found at start (`hid::detect`) and, per light, the effect (combo index)
+    /// and colour last chosen here (the devices can't report them).
+    lights: Vec<hid::Light>,
+    light_state: Vec<(Option<usize>, Rgb)>,
+    /// The open per-key window (default when closed) and the light it edits.
+    per_key: HWND,
+    per_key_light: usize,
 }
 
 /// UTF-16 string for Win32 calls.
@@ -345,9 +353,87 @@ fn gpu_modes(caps: &Capabilities) -> Vec<GpuMode> {
     modes
 }
 
-/// This laptop has a feature that needs Experimental to be changed (`Error::Experimental`).
-fn has_experimental(caps: &Capabilities) -> bool {
-    caps.op_transport.is_some() || caps.battery_limit || caps.logo || caps.gpu_auto
+/// This laptop has a feature that needs Experimental to be changed (`Error::Experimental`):
+/// one of the newer firmware features, or an HID light (`has_lights`).
+fn has_experimental(caps: &Capabilities, has_lights: bool) -> bool {
+    caps.op_transport.is_some() || caps.battery_limit || caps.logo || caps.gpu_auto || has_lights
+}
+
+/// First control id of the Lighting rows; light `i` uses `ID_LIGHT + 3*i` .. `+ 2`.
+const ID_LIGHT: i32 = 300;
+/// Most HID lights shown.
+const MAX_LIGHTS: usize = 30;
+
+/// The controls of one Lighting row.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum LightCtl {
+    Effect,
+    Color,
+    PerKey,
+}
+
+/// Control id of `ctl` in the row of light `i`.
+#[allow(clippy::cast_possible_truncation, clippy::cast_possible_wrap, reason = "at most MAX_LIGHTS rows")]
+const fn light_id(i: usize, ctl: LightCtl) -> i32 {
+    ID_LIGHT + 3 * i as i32 + ctl as i32
+}
+
+/// The light and control a Lighting-row id belongs to.
+fn light_ctl(id: i32) -> Option<(usize, LightCtl)> {
+    let offset = usize::try_from(id - ID_LIGHT).ok().filter(|&o| o < 3 * MAX_LIGHTS)?;
+    let ctl = [LightCtl::Effect, LightCtl::Color, LightCtl::PerKey][offset % 3];
+    Some((offset / 3, ctl))
+}
+
+/// Paint an owner-drawn colour button as a swatch of `color`, with its label in black or white,
+/// whichever reads better.
+unsafe fn paint_swatch(dis: &DRAWITEMSTRUCT, color: Rgb) {
+    let disabled = dis.itemState.0 & ODS_DISABLED.0 != 0;
+    let mut rc = dis.rcItem;
+    let edge = if dis.itemState.0 & ODS_SELECTED.0 != 0 { EDGE_SUNKEN } else { EDGE_RAISED };
+    let _ = DrawEdge(dis.hDC, &raw mut rc, edge, BF_RECT | BF_ADJUST);
+    let fill = if disabled { GetSysColor(COLOR_BTNFACE) } else { color.colorref() };
+    let brush = CreateSolidBrush(COLORREF(fill));
+    FillRect(dis.hDC, &raw const rc, brush);
+    let _ = DeleteObject(brush.into());
+    // Perceived brightness (Rec. 601 weights, x1000); above ~55 % black text reads better.
+    let luma = u32::from(color.r) * 299 + u32::from(color.g) * 587 + u32::from(color.b) * 114;
+    let text_color = if disabled {
+        GetSysColor(COLOR_GRAYTEXT)
+    } else if luma > 140_000 {
+        0
+    } else {
+        WHITE
+    };
+    SetTextColor(dis.hDC, COLORREF(text_color));
+    SetBkMode(dis.hDC, TRANSPARENT);
+    let mut text = [0u16; 32];
+    let len = usize::try_from(GetWindowTextW(dis.hwndItem, &mut text)).unwrap_or(0);
+    let mut text_rc = rc;
+    DrawTextW(dis.hDC, &mut text[..len], &raw mut text_rc, DT_CENTER | DT_VCENTER | DT_SINGLELINE);
+    if dis.itemState.0 & ODS_FOCUS.0 != 0 {
+        let _ = InflateRect(&raw mut rc, -2, -2);
+        let _ = DrawFocusRect(dis.hDC, &raw const rc);
+    }
+}
+
+/// Per-key window: class, control ids (key `led` = `ID_KEY + led`), and grid cell size. Acer's
+/// tables list LEDs column by column, six rows each, bottom row first (Left Control, Left
+/// Shift, Caps Lock, Tab, backtick, Escape), so LED n sits at column n / 6, row 5 - n % 6.
+const PER_KEY_CLASS: PCWSTR = w!("RustyPredator.PerKey");
+const ID_KEY: i32 = 1000;
+const ID_FILL: i32 = 900;
+const ID_APPLY: i32 = 901;
+const KEY_W: i32 = 44;
+const KEY_H: i32 = 32;
+const KEY_GAP: i32 = 2;
+
+/// Grid position (96-DPI x, y) of LED `led` in the per-key window.
+#[allow(clippy::cast_possible_truncation, clippy::cast_possible_wrap, reason = "fewer than 126 LEDs")]
+const fn key_pos(led: usize) -> (i32, i32) {
+    let col = (led / 6) as i32;
+    let row = 5 - (led % 6) as i32;
+    (8 + col * (KEY_W + KEY_GAP), 8 + row * (KEY_H + KEY_GAP))
 }
 
 /// `debug.log` next to the settings, only when a file named `debug` exists there.
@@ -378,6 +464,19 @@ impl App {
     /// Create a child control at a 96-DPI position, with the dialog font.
     #[allow(clippy::too_many_arguments, reason = "mirrors CreateWindowExW: class, text, style, rectangle, id")]
     unsafe fn child(&self, class: PCWSTR, text: &str, style: u32, x: i32, y: i32, w: i32, h: i32, id: i32) -> HWND {
+        self.child_of(self.hwnd, class, text, style, (x, y, w, h), id)
+    }
+
+    /// `child` in another parent window (the per-key window); `rect` is x, y, w, h.
+    unsafe fn child_of(
+        &self,
+        parent: HWND,
+        class: PCWSTR,
+        text: &str,
+        style: u32,
+        (x, y, w, h): (i32, i32, i32, i32),
+        id: i32,
+    ) -> HWND {
         let hwnd = CreateWindowExW(
             WINDOW_EX_STYLE(0),
             class,
@@ -387,7 +486,7 @@ impl App {
             self.px(y),
             self.px(w),
             self.px(h),
-            Some(self.hwnd),
+            Some(parent),
             Some(HMENU(id as isize as *mut _)),
             None,
             None,
@@ -515,6 +614,7 @@ impl App {
         y = self.build_fans(&caps, y);
         y = self.build_performance(&caps, y);
         y = self.build_keyboard(&caps, y);
+        y = self.build_lighting(y);
         y = self.build_system(&caps, y);
         // Status line and the read-only Detect button (writes a full feature report).
         let bottom = self.row(
@@ -648,6 +748,32 @@ impl App {
         self.section("Keyboard", y, &[&effect_row, &slider_row, &swatches, &keys_row, &logo_row])
     }
 
+    /// One row per HID light: effect, colour and, for per-key keyboards, the per-key window.
+    unsafe fn build_lighting(&mut self, y: i32) -> i32 {
+        let lights = self.lights.clone();
+        let names: Vec<String> = lights.iter().map(hid::Light::name).collect();
+        let effects: Vec<Vec<&str>> = lights.iter().map(hid::Light::effects).collect();
+        let rows: Vec<Vec<Ctl>> = lights
+            .iter()
+            .enumerate()
+            .map(|(i, light)| {
+                vec![
+                    Ctl { kind: Kind::Label(&names[i]), id: -1, w: 140, show: true },
+                    Ctl { kind: Kind::Combo(&effects[i]), id: light_id(i, LightCtl::Effect), w: 110, show: true },
+                    Ctl { kind: Kind::Swatch("Color"), id: light_id(i, LightCtl::Color), w: 70, show: true },
+                    Ctl {
+                        kind: Kind::Button("Per-key..."),
+                        id: light_id(i, LightCtl::PerKey),
+                        w: 90,
+                        show: light.keys().is_some(),
+                    },
+                ]
+            })
+            .collect();
+        let rows: Vec<&[Ctl]> = rows.iter().map(Vec::as_slice).collect();
+        self.section("Lighting", y, &rows)
+    }
+
     /// Boot animation and USB charging when off.
     unsafe fn build_system(&mut self, caps: &Capabilities, y: i32) -> i32 {
         let floors = USB_CHARGE_FLOORS.map(usb_charge_label);
@@ -667,7 +793,7 @@ impl App {
             kind: Kind::Check("Experimental features (untested on this model)"),
             id: ID_EXPERIMENTAL,
             w: 320,
-            show: has_experimental(caps),
+            show: has_experimental(caps, !self.lights.is_empty()),
         }];
         self.section("System", y, &[&row, &battery, &experimental])
     }
@@ -719,6 +845,13 @@ impl App {
         self.set_combo_sel(ID_LOGO_EFFECT, s.logo_effect as usize);
         for id in [ID_OP_MODE, ID_BATTERY_LIMIT, ID_LOGO_EFFECT, ID_LOGO_COLOR] {
             let _ = EnableWindow(item(self.hwnd, id), experimental);
+        }
+        for i in 0..self.light_state.len() {
+            self.set_combo_sel(light_id(i, LightCtl::Effect), self.light_state[i].0.unwrap_or(usize::MAX));
+            for ctl in [LightCtl::Effect, LightCtl::Color, LightCtl::PerKey] {
+                let _ = EnableWindow(item(self.hwnd, light_id(i, ctl)), experimental);
+            }
+            let _ = InvalidateRect(Some(item(self.hwnd, light_id(i, LightCtl::Color))), None, true);
         }
         // The note is hidden on models without a GPU mode switch.
         let note = match self.gpu_mode_next {
@@ -1069,7 +1202,7 @@ impl App {
     unsafe fn detect_features(&mut self) {
         let (product, bios) = firmware_ids();
         let text = match Wmi::connect() {
-            Ok(w) => status_report::detect(w, &product, &bios).0,
+            Ok(w) => status_report::detect(w, &product, &bios, &hid::bus::list()).0,
             Err(e) => format!("error: {e}\n"),
         };
         let Some(dir) = settings::path().and_then(|p| p.parent().map(std::path::Path::to_path_buf)) else {
@@ -1251,7 +1384,131 @@ impl App {
                 };
                 self.done(Ok(()), msg);
             }
+            _ => {
+                if let Some((i, ctl)) = light_ctl(id) {
+                    self.on_light(i, ctl, code);
+                }
+            }
+        }
+    }
+
+    /// A Lighting-row control: effect, colour (applied with the chosen effect, Static until one
+    /// is chosen), or the per-key window.
+    unsafe fn on_light(&mut self, i: usize, ctl: LightCtl, code: u32) {
+        let Some(light) = self.lights.get(i).cloned() else { return };
+        let apply = |app: &mut App, index: usize, color: Rgb| {
+            let r = app.ctl.require_experimental("HID lighting").and_then(|()| light.apply(index, color));
+            if r.is_ok() {
+                app.light_state[i] = (Some(index), color);
+            }
+            let effect = light.effects().get(index).copied().unwrap_or_default();
+            app.done(r, &format!("{}: {effect} {}", light.name(), color.to_hex()));
+        };
+        match ctl {
+            LightCtl::Effect if code == CBN_SELCHANGE_ => {
+                if let Ok(index) = usize::try_from(self.combo_sel(light_id(i, ctl))) {
+                    apply(self, index, self.light_state[i].1);
+                }
+            }
+            LightCtl::Color if code == BN_CLICKED_ => {
+                if let Some(c) = self.pick_color(self.light_state[i].1) {
+                    apply(self, self.light_state[i].0.unwrap_or(1), c);
+                }
+            }
+            LightCtl::PerKey if code == BN_CLICKED_ => self.open_per_key(i),
             _ => {}
+        }
+    }
+
+    /// Open the per-key window for light `i` (a keyboard with Acer's LED table), or bring it to
+    /// the front if it is open.
+    unsafe fn open_per_key(&mut self, i: usize) {
+        if !self.per_key.is_invalid() && IsWindow(Some(self.per_key)).as_bool() {
+            let _ = BringWindowToTop(self.per_key);
+            return;
+        }
+        let Some(keys) = self.lights.get(i).and_then(hid::Light::keys) else { return };
+        let leds = hid::keyboard::LEDS;
+        if self.ctl.settings.per_key.len() < leds {
+            let fill = self.light_state[i].1;
+            self.ctl.settings.per_key.resize(leds, fill);
+        }
+        let style = WS_OVERLAPPED | WS_CAPTION | WS_SYSMENU;
+        let (grid_w, _) = key_pos(leds - 1);
+        let bottom = 8 + 6 * (KEY_H + KEY_GAP) + 4;
+        let mut rc = RECT { left: 0, top: 0, right: self.px(grid_w + KEY_W + 8), bottom: self.px(bottom + 34) };
+        let _ = AdjustWindowRectEx(&raw mut rc, style, false, WINDOW_EX_STYLE(0));
+        let title = format!("{TITLE}: per-key colours");
+        let Ok(hwnd) = CreateWindowExW(
+            WINDOW_EX_STYLE(0),
+            PER_KEY_CLASS,
+            &wide(&title),
+            style,
+            CW_USEDEFAULT,
+            CW_USEDEFAULT,
+            rc.right - rc.left,
+            rc.bottom - rc.top,
+            Some(self.hwnd),
+            None,
+            GetModuleHandleW(None).ok().map(Into::into),
+            None,
+        ) else {
+            return;
+        };
+        self.per_key = hwnd;
+        self.per_key_light = i;
+        let tab = WS_TABSTOP.0;
+        for k in &keys {
+            let (x, y) = key_pos(k.led);
+            self.child_of(
+                hwnd,
+                w!("BUTTON"),
+                &k.name,
+                BS_OWNERDRAW_ | tab,
+                (x, y, KEY_W, KEY_H),
+                row_id(ID_KEY, k.led),
+            );
+        }
+        self.child_of(hwnd, w!("BUTTON"), "Fill all...", tab, (8, bottom, 90, 26), ID_FILL);
+        self.child_of(hwnd, w!("BUTTON"), "Apply", tab, (104, bottom, 80, 26), ID_APPLY);
+        let hint = "Click a key to choose its colour, then Apply.";
+        self.child_of(hwnd, w!("STATIC"), hint, SS_CENTERIMAGE_, (192, bottom, 400, 26), -1);
+        let _ = ShowWindow(hwnd, SW_SHOWNORMAL);
+    }
+
+    /// `WM_COMMAND` in the per-key window: a key (pick its colour), Fill all, or Apply.
+    unsafe fn on_per_key_command(&mut self, id: i32, code: u32) {
+        if code != BN_CLICKED_ {
+            return;
+        }
+        let leds = hid::keyboard::LEDS;
+        let repaint = |app: &App, led: usize| {
+            let _ = InvalidateRect(Some(item(app.per_key, row_id(ID_KEY, led))), None, true);
+        };
+        match id {
+            ID_FILL => {
+                let first = self.ctl.settings.per_key.first().copied().unwrap_or(Rgb::ACER_CYAN);
+                if let Some(c) = self.pick_color(first) {
+                    self.ctl.settings.per_key = vec![c; leds];
+                    (0..leds).for_each(|led| repaint(self, led));
+                }
+            }
+            ID_APPLY => {
+                let Some(light) = self.lights.get(self.per_key_light).cloned() else { return };
+                let r = self
+                    .ctl
+                    .require_experimental("HID lighting")
+                    .and_then(|()| light.apply_keys(&self.ctl.settings.per_key));
+                self.done(r, &format!("{}: per-key colours applied", light.name()));
+            }
+            _ => {
+                if let Some(led) = row_index(id, ID_KEY, leds) {
+                    if let Some(c) = self.pick_color(self.ctl.settings.per_key[led]) {
+                        self.ctl.settings.per_key[led] = c;
+                        repaint(self, led);
+                    }
+                }
+            }
         }
     }
 
@@ -1299,42 +1556,20 @@ impl App {
         }
     }
 
-    /// `WM_DRAWITEM`: paint a zone / effect color button as a swatch of its color, with the
-    /// label in black or white, whichever reads better.
+    /// `WM_DRAWITEM` of the main window: paint a colour button (zone, effect colour, logo, light)
+    /// as a swatch of its colour.
     unsafe fn draw_swatch(&self, dis: &DRAWITEMSTRUCT) {
-        let zone = i32::try_from(dis.CtlID).ok().and_then(|id| row_index(id, ID_ZONE, KB_ZONES));
-        let color = match zone {
-            Some(z) => self.ctl.settings.zones[z],
-            None if i32::try_from(dis.CtlID) == Ok(ID_LOGO_COLOR) => self.ctl.settings.logo_color,
-            None => self.ctl.settings.kb.color,
-        };
-        let disabled = dis.itemState.0 & ODS_DISABLED.0 != 0;
-        let mut rc = dis.rcItem;
-        let edge = if dis.itemState.0 & ODS_SELECTED.0 != 0 { EDGE_SUNKEN } else { EDGE_RAISED };
-        let _ = DrawEdge(dis.hDC, &raw mut rc, edge, BF_RECT | BF_ADJUST);
-        let fill = if disabled { GetSysColor(COLOR_BTNFACE) } else { color.colorref() };
-        let brush = CreateSolidBrush(COLORREF(fill));
-        FillRect(dis.hDC, &raw const rc, brush);
-        let _ = DeleteObject(brush.into());
-        // Perceived brightness (Rec. 601 weights, x1000); above ~55 % black text reads better.
-        let luma = u32::from(color.r) * 299 + u32::from(color.g) * 587 + u32::from(color.b) * 114;
-        let text_color = if disabled {
-            GetSysColor(COLOR_GRAYTEXT)
-        } else if luma > 140_000 {
-            0
+        let id = i32::try_from(dis.CtlID).unwrap_or(-1);
+        let color = if let Some(z) = row_index(id, ID_ZONE, KB_ZONES) {
+            self.ctl.settings.zones[z]
+        } else if id == ID_LOGO_COLOR {
+            self.ctl.settings.logo_color
+        } else if let Some((i, LightCtl::Color)) = light_ctl(id) {
+            self.light_state.get(i).map_or(Rgb::ACER_CYAN, |s| s.1)
         } else {
-            WHITE
+            self.ctl.settings.kb.color
         };
-        SetTextColor(dis.hDC, COLORREF(text_color));
-        SetBkMode(dis.hDC, TRANSPARENT);
-        let mut text = [0u16; 32];
-        let len = usize::try_from(GetWindowTextW(dis.hwndItem, &mut text)).unwrap_or(0);
-        let mut text_rc = rc;
-        DrawTextW(dis.hDC, &mut text[..len], &raw mut text_rc, DT_CENTER | DT_VCENTER | DT_SINGLELINE);
-        if dis.itemState.0 & ODS_FOCUS.0 != 0 {
-            let _ = InflateRect(&raw mut rc, -2, -2);
-            let _ = DrawFocusRect(dis.hDC, &raw const rc);
-        }
+        paint_swatch(dis, color);
     }
 
     /// `WM_POWERBROADCAST`: AC/battery change (`resumed` = false) or resume from sleep.
@@ -1614,6 +1849,49 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
     }
 }
 
+/// The per-key window's procedure. It reaches the `App` through its owner, the main window.
+unsafe extern "system" fn per_key_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
+    let owner = GetWindow(hwnd, GW_OWNER).unwrap_or_default();
+    let Some(a) = app(owner) else { return DefWindowProcW(hwnd, msg, wp, lp) };
+    match msg {
+        WM_COMMAND => {
+            a.on_per_key_command(i32::from(loword(wp.0)), u32::from(hiword(wp.0)));
+            LRESULT(0)
+        }
+        WM_DRAWITEM => {
+            let dis = &*(lp.0 as *const DRAWITEMSTRUCT);
+            let led = i32::try_from(dis.CtlID).ok().and_then(|id| row_index(id, ID_KEY, hid::keyboard::LEDS));
+            let color = led.and_then(|l| a.ctl.settings.per_key.get(l)).copied().unwrap_or(Rgb::new(0, 0, 0));
+            paint_swatch(dis, color);
+            LRESULT(1)
+        }
+        WM_CTLCOLORSTATIC => {
+            SetBkMode(HDC(wp.0 as *mut _), TRANSPARENT);
+            LRESULT(GetSysColorBrush(COLOR_BTNFACE).0 as isize)
+        }
+        WM_DESTROY => {
+            a.per_key = HWND::default();
+            LRESULT(0)
+        }
+        _ => DefWindowProcW(hwnd, msg, wp, lp),
+    }
+}
+
+/// Register the per-key window's class (once, at start).
+unsafe fn register_per_key_class() {
+    let hinst = GetModuleHandleW(None).unwrap_or_default();
+    let wc = WNDCLASSEXW {
+        cbSize: size_u32::<WNDCLASSEXW>(),
+        lpfnWndProc: Some(per_key_proc),
+        hInstance: hinst.into(),
+        hCursor: LoadCursorW(None, IDC_ARROW).unwrap_or_default(),
+        hbrBackground: GetSysColorBrush(COLOR_BTNFACE),
+        lpszClassName: PER_KEY_CLASS,
+        ..Default::default()
+    };
+    RegisterClassExW(&raw const wc);
+}
+
 /// Background thread that blocks on `APGeEvent` and posts each event to the window as
 /// `WM_APP_HWEVENT`. Ends when the window is gone.
 fn spawn_event_thread(hwnd: HWND) {
@@ -1809,6 +2087,9 @@ pub fn run(mode: StartMode) -> i32 {
             return 1;
         };
         let font = message_font();
+        // Read-only: lists HID collections and asks KYD100 devices for their lights.
+        let lights: Vec<hid::Light> = hid::detect().into_iter().take(MAX_LIGHTS).collect();
+        register_per_key_class();
 
         let app = Box::into_raw(Box::new(App {
             ctl,
@@ -1827,6 +2108,10 @@ pub fn run(mode: StartMode) -> i32 {
             debug: open_debug_log(),
             gpu_mode_running: running_gpu_mode(&display_adapter_ids()),
             gpu_mode_next: None,
+            lights: lights.clone(),
+            light_state: vec![(None, Rgb::ACER_CYAN); lights.len()],
+            per_key: HWND::default(),
+            per_key_light: 0,
         }));
         let a = &mut *app;
         // Not the firmware's value: it reads Discrete after every start on the PT515-51.

@@ -1,0 +1,130 @@
+# Sunrex 05AF:668E,868E  zone "Keyboard_US_668/Keyboard_US_868"  (SunrexUSBKeyboard.dll, PredatorSense 5.2.109)
+# names: const char*[126] @0x1800118d0, used by SetupZones FUN_180009040 (loop i<0x7e)
+# slot : int32[126] @0x180010eb0, used by DeviceUpdateLEDs @0x18000ba90: report buffer[4*slot]=0,[4*slot+1..3]=R,G,B; -1 = not sent
+# columns: led_index slot name   ("." = Unused)
+0 5 Left Control
+1 4 Left Shift
+2 3 Caps Lock
+3 2 Tab
+4 1 `
+5 0 Escape
+6 11 Left Fn
+7 10 045
+8 9 A
+9 8 Q
+10 7 1
+11 6 F1
+12 17 Left Windows
+13 16 Z
+14 15 S
+15 14 W
+16 13 2
+17 12 F2
+18 23 Left Alt
+19 22 X
+20 21 D
+21 20 E
+22 19 3
+23 18 F3
+24 29 131
+25 28 C
+26 27 F
+27 26 R
+28 25 4
+29 24 F4
+30 -1 .
+31 34 V
+32 33 G
+33 32 T
+34 31 5
+35 30 F5
+36 41 Space
+37 40 B
+38 39 H
+39 38 Y
+40 37 6
+41 36 F6
+42 -1 .
+43 46 N
+44 45 J
+45 44 U
+46 43 7
+47 42 F7
+48 53 130
+49 52 M
+50 51 K
+51 50 I
+52 49 8
+53 48 F8
+54 59 Right Alt
+55 58 ,
+56 57 L
+57 56 O
+58 55 9
+59 54 F9
+60 65 Menu
+61 64 .
+62 63 ;
+63 62 P
+64 61 0
+65 60 F10
+66 -1 .
+67 70 /
+68 69 '
+69 68 [
+70 67 -
+71 66 F11
+72 -1 .
+73 -1 .
+74 -1 .
+75 74 ]
+76 73 -
+77 72 F12
+78 83 Right Control
+79 82 056
+80 -1 .
+81 -1 .
+82 -1 .
+83 78 My Key
+84 89 Left Arrow
+85 88 Right Shift
+86 87 042
+87 -1 .
+88 85 014
+89 84 Print Screen
+90 95 Down Arrow
+91 94 Up Arrow
+92 93 Enter
+93 92 \ (ANSI)
+94 91 Backspace
+95 90 Delete
+96 101 Right Arrow
+97 100 Number Pad 1
+98 99 Number Pad 4
+99 98 Number Pad 7
+100 97 PredatorSense
+101 96 Media Previous
+102 107 Number Pad 0
+103 106 Number Pad 2
+104 105 Number Pad 5
+105 104 Number Pad 8
+106 103 Num Lock
+107 102 Media Play/Pause
+108 113 Number Pad .
+109 112 Number Pad 3
+110 111 Number Pad 6
+111 110 Number Pad 9
+112 109 Number Pad /
+113 108 Media Next Track
+114 119 Number Pad Enter
+115 -1 .
+116 117 Number Pad +
+117 116 Number Pad -
+118 115 Number Pad *
+119 114 Power
+120 -1 .
+121 -1 .
+122 -1 .
+123 -1 .
+124 -1 .
+125 -1 .

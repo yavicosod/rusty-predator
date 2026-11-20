@@ -10,12 +10,14 @@
 //! - `settings`: the settings file.
 //! - `smbios`: Acer's OEM SMBIOS structures (gaming-interface version, keyboard type, hotkeys).
 //! - `gui`: the Win32 window and tray icon; `status_report`: `--status`.
+//! - `hid`: Acer's HID lighting devices (per-key keyboards, Darfon lights, EC zones).
 //! - `system`: small Windows helpers (System32 programs, power status).
 
 pub mod controller;
 pub mod eco_limits;
 pub mod fan_curve;
 pub mod gui;
+pub mod hid;
 pub mod protocol;
 pub mod settings;
 pub mod smbios;

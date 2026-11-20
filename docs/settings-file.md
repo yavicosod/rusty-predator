@@ -89,6 +89,10 @@ so the values here are only a record of the last state.
 | `overdrive` | 0, 1 | 1 | LCD overdrive. |
 | `boot_animation` | 0, 1 | 1 | Boot animation and sound. |
 | `usb_charge` | 0, 10, 20, 30 | 0 | USB charging when off: 0 = off, otherwise the battery level at which it stops. |
+| `experimental` | 0 / 1 | 0 | Allow changing the newer-model and HID-lighting features, which are untested on real hardware. |
+| `logo_effect` | 0-3 | 1 | Lid logo: 0 Off, 1 Static, 2 Breathing, 3 Neon (newer models). |
+| `logo_color` | `#RRGGBB` | `#00AEC7` | Lid logo colour. |
+| `per_key` | comma-separated `#RRGGBB`, up to 126 | empty | Per-key keyboard colours by LED index, as last applied in the per-key window. |
 
 ### Keyboard
 

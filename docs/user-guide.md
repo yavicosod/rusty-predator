@@ -84,6 +84,29 @@ Monitoring shows what the fan really does.
 - **USB charging when off**: keeps the USB ports powered while the laptop is off, for charging a
   phone. It stops when the battery falls to the chosen level (10, 20 or 30 %), so
   there is always charge left to start the laptop. *Off* disables it.
+- **Battery charge limit** (newer models): stops charging at 80 %, which is easier on a battery
+  that stays plugged in.
+- **Experimental features (untested on this model)**: shown only on laptops that have one of the
+  features below. They follow Acer's own software and an independent tool, but were never tested
+  on such a laptop, so they can be seen but not changed until you tick this box.
+
+The window shows only what your laptop has. On a laptop without a feature, its control is not
+there at all, and a group with nothing in it disappears.
+
+### Newer-model features
+
+These appear only when the firmware or the hardware has them, and need Experimental features:
+
+- **Firmware mode** (Performance group): the laptop's own operating modes, such as Quiet,
+  Balanced, Performance, Turbo and Eco. The mode key cycles them: Balanced, Performance, Turbo
+  and Quiet on AC, and Balanced and Eco on battery.
+- **Logo** (Keyboard group): the lid logo's effect (Off, Static, Breathing, Neon) and colour.
+- **GPU mode: Automatic**: offered when the firmware has it.
+- **Lighting** group: one row per HID light Acer connects over USB (per-key keyboard, logo,
+  light bar, InfiniteRing, EC lighting zones), each with an effect and a colour. A per-key
+  keyboard also has **Per-key...**, which opens a window with a button for each key: click a key
+  to choose its colour, **Fill all...** to set them all, then **Apply**. Your per-key colours are
+  kept for next time.
 
 ### Status line
 

@@ -72,6 +72,9 @@ pub struct Settings {
     /// Keys `logo_effect`, `logo_color`.
     pub logo_effect: LogoEffect,
     pub logo_color: Rgb,
+    /// Per-key keyboard colours by LED index, as last applied in the per-key window (empty when
+    /// never set). Key `per_key`: comma-separated `#RRGGBB`.
+    pub per_key: Vec<Rgb>,
 }
 
 impl Default for Settings {
@@ -102,6 +105,7 @@ impl Default for Settings {
             experimental: false,
             logo_effect: LogoEffect::Static,
             logo_color: Rgb::ACER_CYAN,
+            per_key: Vec::new(),
         }
     }
 }
@@ -153,6 +157,9 @@ pub fn save(s: &Settings) -> io::Result<()> {
     })
 }
 
+/// Most per-key colours kept (the per-key keyboards have 126 LEDs).
+const PER_KEY_MAX: usize = crate::hid::keyboard::LEDS;
+
 /// Eco GPU clock caps accepted from the file (MHz), besides 0 = no cap.
 const ECO_GPU_MHZ: std::ops::RangeInclusive<u16> = 300..=3000;
 
@@ -168,6 +175,12 @@ fn flag(v: &str) -> Option<bool> {
         "0" | "false" => Some(false),
         _ => None,
     }
+}
+
+/// Per-key colours: all or nothing, so one bad colour or too many keys keeps the previous value.
+fn parse_per_key(v: &str) -> Option<Vec<Rgb>> {
+    let colors: Option<Vec<Rgb>> = v.split(',').map(|c| Rgb::parse_hex(c.trim())).collect();
+    colors.filter(|c| c.len() <= PER_KEY_MAX)
 }
 
 /// Settings from the file's text; never fails (see the module comment).
@@ -234,6 +247,7 @@ pub fn parse(text: &str) -> Settings {
             "experimental" => s.experimental = flag(v).unwrap_or(s.experimental),
             "logo_effect" => s.logo_effect = num(v, 255).and_then(LogoEffect::from_u8).unwrap_or(s.logo_effect),
             "logo_color" => s.logo_color = Rgb::parse_hex(v).unwrap_or(s.logo_color),
+            "per_key" => s.per_key = parse_per_key(v).unwrap_or_else(|| s.per_key.clone()),
             "win_key" => s.win_key = flag(v).unwrap_or(s.win_key),
             "kb_timeout" => s.kb_timeout = num(v, 255).unwrap_or(s.kb_timeout),
             // 0 = no GPU cap; otherwise a sane clock range.
@@ -316,6 +330,7 @@ pub fn serialize(s: &Settings) -> String {
     kv("experimental", u8::from(s.experimental).to_string());
     kv("logo_effect", (s.logo_effect as u8).to_string());
     kv("logo_color", s.logo_color.to_hex());
+    kv("per_key", s.per_key.iter().map(|c| c.to_hex()).collect::<Vec<_>>().join(","));
     // Keyboard.
     kv("win_key", u8::from(s.win_key).to_string());
     kv("kb_timeout", s.kb_timeout.to_string());
@@ -366,8 +381,24 @@ mod tests {
             experimental: true,
             logo_effect: LogoEffect::Neon,
             logo_color: Rgb::new(9, 8, 7),
+            per_key: vec![Rgb::new(1, 2, 3), Rgb::new(255, 0, 0)],
         };
         assert_eq!(parse(&serialize(&s)), s);
+    }
+
+    #[test]
+    fn per_key_colors_are_all_or_nothing() {
+        assert_eq!(parse("per_key=#010203,#FF0000").per_key, [Rgb::new(1, 2, 3), Rgb::new(255, 0, 0)]);
+        assert_eq!(parse("per_key= #010203 , #ff0000 ").per_key.len(), 2);
+        let d = Settings::default();
+        assert_eq!(d.per_key, []);
+        for bad in ["per_key=#010203,nope", "per_key=", "per_key=#12345"] {
+            assert_eq!(parse(bad), d, "{bad}");
+        }
+        let too_many = vec!["#000000"; PER_KEY_MAX + 1].join(",");
+        assert_eq!(parse(&format!("per_key={too_many}")).per_key, []);
+        let all = vec!["#000000"; PER_KEY_MAX].join(",");
+        assert_eq!(parse(&format!("per_key={all}")).per_key.len(), PER_KEY_MAX);
     }
 
     #[test]

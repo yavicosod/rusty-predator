@@ -137,9 +137,9 @@ runtime. It was called Predator Lite up to version 0.1.1.
 | Laptop | Status |
 |---|---|
 | **Acer Predator Triton 500 (PT515-51)**, BIOS V1.13, Windows 11 | **Tested.** Every feature was used on this laptop, and almost every firmware write was checked by reading it back. The [verification status](docs/firmware-interface.md#verification-status) lists the exceptions. |
-| Other Acer Predator / Helios / Triton / Nitro models from about 2018 to 2021 with a zone-lit keyboard | **Likely to work, not tested.** These use the same firmware interface. Features the firmware doesn't offer are detected at start and greyed out. |
-| Models with a per-key RGB keyboard | Keyboard lighting won't work: those keyboards are driven over USB, not through the BIOS. Everything else may. |
-| Newer models (about 2022 on, e.g. Helios Neo) that switch performance modes through a "platform profile" | Not supported yet. Fans, monitoring and some settings may still work. |
+| Other Acer Predator / Helios / Triton / Nitro models from about 2018 to 2021 with a zone-lit keyboard | **Likely to work, not tested.** These use the same firmware interface. Features the firmware doesn't offer are detected at start and hidden. |
+| Newer models (about 2022 on, e.g. Helios Neo, Nitro V) with firmware operating modes, a charge limit or a lid logo | **Experimental, not tested.** The app detects these features and shows them. Changing them needs **Experimental features** (in System), because their encodings come from Acer's own software and an independent tool but were never tried on such a laptop. |
+| 2023+ models with per-key RGB keyboards (Chicony, Sunrex), Darfon logo / light bar / InfiniteRing lights or zoned EC lighting | **Experimental, not tested.** These are driven over USB HID. The **Lighting** section and the per-key window appear only when the devices are found, and also need Experimental features. |
 
 Two things were measured on the PT515-51 and may differ on other models:
 - **Fan duty conversion:** another model's fans may run a little faster or slower than the
