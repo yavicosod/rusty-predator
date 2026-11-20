@@ -8,8 +8,8 @@
 
 use crate::fan_curve::FanCurve;
 use crate::protocol::{
-    fan_duty_of, Direction, FanMode, GpuOc, KbBacklight, KbEffect, Rgb, KB_MAX_BRIGHTNESS, KB_MAX_SPEED, KB_ZONES,
-    USB_CHARGE_FLOORS,
+    fan_duty_of, Direction, FanMode, GpuOc, KbBacklight, KbEffect, LogoEffect, Rgb, KB_MAX_BRIGHTNESS, KB_MAX_SPEED,
+    KB_ZONES, USB_CHARGE_FLOORS,
 };
 use std::path::{Path, PathBuf};
 use std::{fs, io};
@@ -65,6 +65,13 @@ pub struct Settings {
     /// Power-off USB charging: 0 = off, else the battery floor in percent (`USB_CHARGE_FLOORS`;
     /// firmware-owned). Key `usb_charge`.
     pub usb_charge: u8,
+    /// Allow changing features whose write encoding is confirmed by Acer's code and another tool
+    /// but untested on real hardware here (`controller::Error::Experimental`). Key `experimental`.
+    pub experimental: bool,
+    /// Logo lighting effect and colour, as last set in the app (the firmware can't report them).
+    /// Keys `logo_effect`, `logo_color`.
+    pub logo_effect: LogoEffect,
+    pub logo_color: Rgb,
 }
 
 impl Default for Settings {
@@ -92,6 +99,9 @@ impl Default for Settings {
             boot_animation: true,
             kb_timeout: 120,
             usb_charge: 0,
+            experimental: false,
+            logo_effect: LogoEffect::Static,
+            logo_color: Rgb::ACER_CYAN,
         }
     }
 }
@@ -221,6 +231,9 @@ pub fn parse(text: &str) -> Settings {
             "usb_charge" => {
                 s.usb_charge = num(v, 255).filter(|f| USB_CHARGE_FLOORS.contains(f)).unwrap_or(s.usb_charge);
             }
+            "experimental" => s.experimental = flag(v).unwrap_or(s.experimental),
+            "logo_effect" => s.logo_effect = num(v, 255).and_then(LogoEffect::from_u8).unwrap_or(s.logo_effect),
+            "logo_color" => s.logo_color = Rgb::parse_hex(v).unwrap_or(s.logo_color),
             "win_key" => s.win_key = flag(v).unwrap_or(s.win_key),
             "kb_timeout" => s.kb_timeout = num(v, 255).unwrap_or(s.kb_timeout),
             // 0 = no GPU cap; otherwise a sane clock range.
@@ -300,6 +313,9 @@ pub fn serialize(s: &Settings) -> String {
     kv("overdrive", u8::from(s.lcd_overdrive).to_string());
     kv("boot_animation", u8::from(s.boot_animation).to_string());
     kv("usb_charge", s.usb_charge.to_string());
+    kv("experimental", u8::from(s.experimental).to_string());
+    kv("logo_effect", (s.logo_effect as u8).to_string());
+    kv("logo_color", s.logo_color.to_hex());
     // Keyboard.
     kv("win_key", u8::from(s.win_key).to_string());
     kv("kb_timeout", s.kb_timeout.to_string());
@@ -347,8 +363,23 @@ mod tests {
             boot_animation: false,
             kb_timeout: 30,
             usb_charge: 20,
+            experimental: true,
+            logo_effect: LogoEffect::Neon,
+            logo_color: Rgb::new(9, 8, 7),
         };
         assert_eq!(parse(&serialize(&s)), s);
+    }
+
+    #[test]
+    fn experimental_and_logo_keys() {
+        let d = Settings::default();
+        assert!(!d.experimental, "experimental features start off");
+        assert!(parse("experimental=1").experimental);
+        assert_eq!(parse("logo_effect=2").logo_effect, LogoEffect::Breathing);
+        assert_eq!(parse("logo_color=#102030").logo_color, Rgb::new(0x10, 0x20, 0x30));
+        for bad in ["experimental=yes", "logo_effect=4", "logo_effect=", "logo_color=#12"] {
+            assert_eq!(parse(bad), d, "{bad}");
+        }
     }
 
     #[test]

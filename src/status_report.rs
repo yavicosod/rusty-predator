@@ -15,18 +15,9 @@ fn raw_hex<B: Backend>(hw: &B, m: Method, input: u64) -> crate::controller::Resu
     hw.call(m, input).map(|v| format!("{v:#x}"))
 }
 
-/// Build the report. Takes the backend by value and hands it back, so tests can inspect the
-/// calls that were made.
-pub fn report<B: Backend>(hw: B) -> (String, B) {
-    let t0 = std::time::Instant::now();
-    let caps = Capabilities::detect(&hw);
-    let detect_ms = t0.elapsed().as_millis();
-    let ctl = Controller::new(hw, caps, Settings::default());
-    let caps = &ctl.caps;
-    let hw = &ctl.hw;
+/// The detected capabilities, one feature group per line.
+fn capability_lines(caps: &Capabilities) -> String {
     let mut out = String::new();
-    let _ = writeln!(out, "rusty-predator {} status (read-only)", env!("CARGO_PKG_VERSION"));
-    let _ = writeln!(out, "capability detection: {detect_ms} ms");
     let _ = writeln!(
         out,
         "fan slots: {:#07b}  zones: {:#06b}  turbo LED: {}  turbo flag: {}  GPU OC: {}  LCD overdrive: {}",
@@ -39,6 +30,33 @@ pub fn report<B: Backend>(hw: B) -> (String, B) {
         caps.smbios.keyboard_area(),
         caps.smbios.entries
     );
+    let _ = writeln!(
+        out,
+        "firmware modes: {:?} via {:?}  GPU auto: {}  battery limit: {}  logo: {}  light bar: {}  dust defender: {}",
+        caps.op_modes,
+        caps.op_transport,
+        caps.gpu_auto,
+        caps.battery_limit,
+        caps.logo,
+        caps.light_bar,
+        caps.dust_defender
+    );
+    out
+}
+
+/// Build the report. Takes the backend by value and hands it back, so tests can inspect the
+/// calls that were made.
+pub fn report<B: Backend>(hw: B) -> (String, B) {
+    let t0 = std::time::Instant::now();
+    let caps = Capabilities::detect(&hw);
+    let detect_ms = t0.elapsed().as_millis();
+    let ctl = Controller::new(hw, caps, Settings::default());
+    let caps = &ctl.caps;
+    let hw = &ctl.hw;
+    let mut out = String::new();
+    let _ = writeln!(out, "rusty-predator {} status (read-only)", env!("CARGO_PKG_VERSION"));
+    let _ = writeln!(out, "capability detection: {detect_ms} ms");
+    out.push_str(&capability_lines(caps));
 
     let t1 = std::time::Instant::now();
     let readings = ctl.read_sensors();
@@ -277,7 +295,7 @@ mod tests {
             "  Get(0x0d02): ",
             "fan table(0): ",
             "battery health control: ",
-            "gaming interface (SMBIOS 0xAC): 2.63  keyboard area: Some(3)",
+            "gaming interface (SMBIOS 0xAC): 2.68  keyboard area: Some(3)",
         ] {
             assert!(text.contains(section), "missing {section:?} in\n{text}");
         }
@@ -287,7 +305,8 @@ mod tests {
         assert!(calls.iter().all(|(m, _)| m.name().starts_with("Get")), "{calls:?}");
         let args_calls = hw.args_calls.borrow();
         assert!(args_calls.iter().all(|(m, _)| m.name().starts_with("Get")), "{args_calls:?}");
-        assert_eq!(args_calls.len(), 1);
+        // Capability detection and the sweep each read the battery status once.
+        assert_eq!(args_calls.len(), 2);
     }
 
     #[test]

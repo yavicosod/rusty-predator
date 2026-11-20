@@ -453,6 +453,14 @@ pub fn fan_speed_input(slot: u32, duty: u8) -> Option<u64> {
     (duty <= 100).then(|| fan_speed_id(slot) | (u64::from(firmware_fan_pct(slot, duty)) << 8))
 }
 
+/// `SetGamingFanSpeed` input with `duty` sent as is, for firmware that takes a plain 0-100 %
+/// (Compal boards per their ACPI; PreySense and OpenSense send it this way). Used where the
+/// firmware reports no fan duty sensors, so the PT515-51 calibration can't apply.
+#[must_use]
+pub fn fan_speed_direct_input(slot: u32, duty: u8) -> Option<u64> {
+    (duty <= 100).then(|| fan_speed_id(slot) | (u64::from(duty) << 8))
+}
+
 // ---------------------------------------------------------------- turbo / misc settings
 
 /// `SetGamingLED` input that turns the Turbo LED on (LED id 1, state in bits 16..).
@@ -482,6 +490,10 @@ pub enum MiscSetting {
     /// Boot (POST) animation and sound, 1 = on (`CommonFunction.Set_Post_AnimationSound`;
     /// `PSAdminAgent` keeps it as `post_animation_support`).
     BootAnimation = 6,
+    /// Operating modes offered: bit n set = mode value n (see `OpTransport::Misc`).
+    OpModeCapability = 10,
+    /// Current operating mode (see `OpTransport::Misc`).
+    OpMode = 11,
 }
 
 /// Display MUX setting, as PredatorSense's "Discrete GPU only" checkbox
@@ -492,15 +504,18 @@ pub enum GpuMode {
     Hybrid = 1,
     /// The NVIDIA GPU drives the screen directly; the Intel GPU is switched off.
     Discrete = 2,
+    /// The firmware picks (newer models; misc 2 value 3 in PredatorSense 5 and OpenSense).
+    Auto = 3,
 }
 
 impl GpuMode {
-    /// Decode misc setting 2; anything but 1 or 2 means the switch is not supported.
+    /// Decode misc setting 2; anything but 1, 2 or 3 means the switch is not supported.
     #[must_use]
     pub const fn from_u8(v: u8) -> Option<GpuMode> {
         match v {
             1 => Some(GpuMode::Hybrid),
             2 => Some(GpuMode::Discrete),
+            3 => Some(GpuMode::Auto),
             _ => None,
         }
     }
@@ -511,9 +526,238 @@ impl GpuMode {
         match self {
             GpuMode::Hybrid => "Hybrid (Optimus)",
             GpuMode::Discrete => "Discrete only",
+            GpuMode::Auto => "Automatic",
         }
     }
 }
+
+/// `SetGamingMiscSetting` status some firmware returns for an accepted GPU mode change (OpenSense
+/// `AcerDevice`): not an error.
+pub const GPU_MODE_ACCEPTED: u8 = 8;
+
+// ---------------------------------------------------------------- operating modes
+
+/// A firmware operating mode (power and thermal profile), by meaning. Laptops from about 2022 have
+/// these instead of a Turbo flag; each transport numbers them differently (`OpTransport`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum OpMode {
+    Quiet,
+    Balanced,
+    Performance,
+    Turbo,
+    /// Battery-only power saving.
+    Eco,
+    /// Acer's stronger Auto fan curve, a mode of its own on the APGe transport.
+    CoolBoost,
+}
+
+impl OpMode {
+    /// Name shown in the window.
+    #[must_use]
+    pub const fn label(self) -> &'static str {
+        match self {
+            OpMode::Quiet => "Quiet",
+            OpMode::Balanced => "Balanced",
+            OpMode::Performance => "Performance",
+            OpMode::Turbo => "Turbo",
+            OpMode::Eco => "Eco",
+            OpMode::CoolBoost => "CoolBoost",
+        }
+    }
+}
+
+/// How a laptop's operating modes are read and written.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum OpTransport {
+    /// Misc setting 11 holds the current mode and misc 10 the offered ones (bit n = mode value n):
+    /// Quiet 0, Balanced 1, Performance 4, Turbo 5, Eco 6. Compal and Quanta firmware from WMI
+    /// 2.86 on (PredatorSense 5 `0x14000d8e6`, OpenSense `AcerProtocol`).
+    Misc,
+    /// `APGeAction` function 7: `GetFunction(0x207)` byte 1 is the current mode,
+    /// `SetFunction(7 | mode << 16)` switches: Normal 0, CoolBoost 1, Silent 2, Performance 3,
+    /// Turbo 4 (Quick Access `SystemUsage`, OpenSense).
+    Apge,
+}
+
+impl OpTransport {
+    /// `(mode, value)` pairs of this transport.
+    const fn table(self) -> &'static [(OpMode, u8)] {
+        match self {
+            OpTransport::Misc => &[
+                (OpMode::Quiet, 0),
+                (OpMode::Balanced, 1),
+                (OpMode::Performance, 4),
+                (OpMode::Turbo, 5),
+                (OpMode::Eco, 6),
+            ],
+            OpTransport::Apge => &[
+                (OpMode::Balanced, 0),
+                (OpMode::CoolBoost, 1),
+                (OpMode::Quiet, 2),
+                (OpMode::Performance, 3),
+                (OpMode::Turbo, 4),
+            ],
+        }
+    }
+
+    /// The mode a firmware value means, if any.
+    #[must_use]
+    pub fn mode(self, value: u8) -> Option<OpMode> {
+        self.table().iter().find(|(_, v)| *v == value).map(|(m, _)| *m)
+    }
+
+    /// The firmware value of `mode`, if this transport has it.
+    #[must_use]
+    pub fn value(self, mode: OpMode) -> Option<u8> {
+        self.table().iter().find(|(m, _)| *m == mode).map(|(_, v)| *v)
+    }
+
+    /// Input that switches to `mode` (`SetGamingMiscSetting` or `SetFunction`).
+    #[must_use]
+    pub fn set_input(self, mode: OpMode) -> Option<u64> {
+        let v = self.value(mode)?;
+        Some(match self {
+            OpTransport::Misc => misc_input(MiscSetting::OpMode, v),
+            OpTransport::Apge => 7 | (u64::from(v) << 16),
+        })
+    }
+}
+
+/// Modes offered by misc 10's mask (bit n = mode value n), in `OpTransport::Misc` order.
+#[must_use]
+pub fn misc_modes_offered(mask: u8) -> Vec<OpMode> {
+    OpTransport::Misc.table().iter().filter(|(_, v)| mask & (1 << v) != 0).map(|(m, _)| *m).collect()
+}
+
+/// Modes offered by `GetFunction(7)`'s output. Where the bitmap sits depends on the gaming-interface
+/// version (Quick Access `SystemUsage::GetFanStatus`): before 2.62 only CoolBoost (byte 1 == 1);
+/// 2.62-2.75 bits 0-1 of byte 2 (CoolBoost, Silent); from 2.76 (or unknown) byte 2 with bit 0
+/// CoolBoost, 1 Silent, 2 Performance, 3 Turbo. Normal (Balanced) comes with any other mode.
+#[must_use]
+pub fn apge_modes_offered(output: u64, version: Option<(u8, u8)>) -> Vec<OpMode> {
+    if byte(output, 0) != 0 {
+        return Vec::new();
+    }
+    let bits = match version {
+        Some(v) if v < (2, 62) => u8::from(byte(output, 1) == 1),
+        Some(v) if v < (2, 76) => byte(output, 2) & 0b11,
+        _ => byte(output, 2) & 0b1111,
+    };
+    let mut modes = Vec::new();
+    if bits & 0b1110 != 0 {
+        modes.push(OpMode::Balanced);
+    }
+    let flagged = [(0, OpMode::CoolBoost), (1, OpMode::Quiet), (2, OpMode::Performance), (3, OpMode::Turbo)];
+    modes.extend(flagged.iter().filter(|(bit, _)| bits & (1 << bit) != 0).map(|(_, m)| *m));
+    modes
+}
+
+/// The mode the mode key switches to, in PredatorSense 5's order: on AC Balanced, Performance,
+/// Turbo, Quiet and around; on battery Balanced and Eco (Quiet when there is no Eco). Modes the
+/// laptop doesn't offer are skipped; `None` when it offers none of them.
+#[must_use]
+pub fn next_op_mode(current: Option<OpMode>, offered: &[OpMode], on_ac: bool) -> Option<OpMode> {
+    let order: &[OpMode] = if on_ac {
+        &[OpMode::Balanced, OpMode::Performance, OpMode::Turbo, OpMode::Quiet]
+    } else if offered.contains(&OpMode::Eco) {
+        &[OpMode::Balanced, OpMode::Eco]
+    } else {
+        &[OpMode::Balanced, OpMode::Quiet]
+    };
+    let cycle: Vec<OpMode> = order.iter().copied().filter(|m| offered.contains(m)).collect();
+    let next = current.and_then(|c| cycle.iter().position(|m| *m == c)).map_or(0, |i| i + 1);
+    cycle.get(next % cycle.len().max(1)).copied()
+}
+
+// ---------------------------------------------------------------- battery and logo
+
+/// `BatteryControl.GetBatteryHealthControlStatus` inputs: battery 1, query 1, 2 reserved bytes.
+#[must_use]
+pub fn battery_status_args() -> [Arg; 3] {
+    [Arg::Int(1), Arg::Int(1), Arg::Bytes(vec![0, 0])]
+}
+
+/// Charge limit (health mode, 80 %) from the status outputs `[uFunctionList]`, `uReturn[2]`,
+/// `uFunctionStatus[5]`: `Some(on)` when health mode (bit 0 of the list) is supported and every
+/// `uReturn` byte is 0 (Care Center `BatteryElementCtl`, OpenSense `BatteryProtocol`).
+#[must_use]
+pub fn decode_battery_limit(outs: &[Vec<u64>]) -> Option<bool> {
+    let [list, ret, status] = outs else { return None };
+    let supported = list.first().is_some_and(|l| l & 1 != 0) && ret.iter().all(|&r| r == 0);
+    supported.then(|| status.first() == Some(&1))
+}
+
+/// `BatteryControl.SetBatteryHealthControl` inputs switching the charge limit: battery 1, mask 1
+/// (health mode), status, 5 reserved bytes.
+#[must_use]
+pub fn battery_limit_args(on: bool) -> [Arg; 4] {
+    [Arg::Int(1), Arg::Int(1), Arg::Int(u64::from(on)), Arg::Bytes(vec![0; 5])]
+}
+
+/// Lid or keyboard logo effect (`SetGamingLEDBehavior` value).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum LogoEffect {
+    Off,
+    Static,
+    Breathing,
+    Neon,
+}
+
+impl LogoEffect {
+    /// All effects, in combo-box order.
+    pub const ALL: [LogoEffect; 4] = [LogoEffect::Off, LogoEffect::Static, LogoEffect::Breathing, LogoEffect::Neon];
+
+    /// Name shown in the window.
+    #[must_use]
+    pub const fn label(self) -> &'static str {
+        match self {
+            LogoEffect::Off => "Off",
+            LogoEffect::Static => "Static",
+            LogoEffect::Breathing => "Breathing",
+            LogoEffect::Neon => "Neon",
+        }
+    }
+
+    /// Settings-file value (the combo index).
+    #[must_use]
+    pub const fn from_u8(v: u8) -> Option<LogoEffect> {
+        match v {
+            0 => Some(LogoEffect::Off),
+            1 => Some(LogoEffect::Static),
+            2 => Some(LogoEffect::Breathing),
+            3 => Some(LogoEffect::Neon),
+            _ => None,
+        }
+    }
+}
+
+/// `SetGamingLEDColor` input: logo 1, colour, brightness 0-100 (`AcerECLightbarController.dll`
+/// `0x180014a4c`, OpenSense `LogoProtocol`). Off is brightness 0.
+#[must_use]
+pub fn logo_color_input(c: Rgb, effect: LogoEffect) -> u64 {
+    let brightness: u64 = if effect == LogoEffect::Off { 0 } else { 100 };
+    1 | (u64::from(c.r) << 8) | (u64::from(c.g) << 16) | (u64::from(c.b) << 24) | (brightness << 32)
+}
+
+/// `SetGamingLEDBehavior` input: logo 1, behavior Static 1, Breathing 3, Neon 4 (Off stays Static).
+#[must_use]
+pub const fn logo_behavior_input(effect: LogoEffect) -> u64 {
+    let b = match effect {
+        LogoEffect::Off | LogoEffect::Static => 1,
+        LogoEffect::Breathing => 3,
+        LogoEffect::Neon => 4,
+    };
+    1 | (b << 16)
+}
+
+/// `GetGamingLEDBehavior` input probing the logo.
+pub const LOGO_ID: u64 = 1;
+
+/// `GetGamingLED` input of the EC light bar (its layout is in bytes 5-8 or 5-12 of the answer).
+pub const LIGHT_BAR_ID: u64 = 0x10;
+
+/// `GetFunction` input reporting Dust Defender support (byte 3 from interface 2.62, else byte 1).
+pub const DUST_DEFENDER_GET: u64 = 0x107;
 
 /// GPU mode the machine is running in, from the display adapters Windows sees: in Hybrid the
 /// Intel GPU (PCI vendor 8086) is on; in Discrete only the firmware hides it.
@@ -915,8 +1159,11 @@ pub fn kb_backlight_payload(kb: &KbBacklight) -> [u8; 16] {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum HwEvent {
     /// `[7, 4, state]`: the Turbo button, sent only in Launch Manager mode. The firmware has
-    /// already flipped Turbo (see `Controller::poll_turbo_button`).
+    /// already flipped Turbo (see `Controller::poll_turbo_button`). On Compal firmware with
+    /// operating modes it is the mode key instead, sent every time, and switches nothing.
     TurboKey,
+    /// `[7, 5, ..]`: the mode key of Quanta firmware (2023+); the app picks the next mode.
+    ModeKey,
     /// `[1, _, ..]`: the keyboard backlight changed (e.g. by its hotkey).
     KbBacklightChanged,
     /// Anything else: the first two bytes.
@@ -949,6 +1196,7 @@ pub const VK_LAUNCH_APP1: u16 = 0xB6;
 pub fn decode_event(detail: &[u8]) -> Option<HwEvent> {
     match detail {
         [7, 4, ..] => Some(HwEvent::TurboKey),
+        [7, 5, ..] => Some(HwEvent::ModeKey),
         [1, _, ..] => Some(HwEvent::KbBacklightChanged),
         [a, b, ..] => Some(HwEvent::Other(*a, *b)),
         _ => None,
@@ -1074,7 +1322,8 @@ mod tests {
         assert_eq!(misc_input(MiscSetting::GpuMode, GpuMode::Discrete as u8), 0x202);
         assert_eq!(GpuMode::from_u8(2), Some(GpuMode::Discrete));
         assert_eq!(GpuMode::from_u8(0), None);
-        assert_eq!(GpuMode::from_u8(3), None);
+        assert_eq!(GpuMode::from_u8(3), Some(GpuMode::Auto));
+        assert_eq!(GpuMode::from_u8(4), None);
         assert_eq!(decode_misc(0x0), Ok(0));
         assert_eq!(decode_misc(0x200), Ok(2));
         assert_eq!(GpuOc::from_u8(3), None);
@@ -1138,10 +1387,113 @@ mod tests {
     }
 
     #[test]
+    fn operating_mode_transports() {
+        use OpMode::{Balanced, CoolBoost, Eco, Performance, Quiet, Turbo};
+        // Misc 11: Quiet 0, Balanced 1, Performance 4, Turbo 5, Eco 6; written as `11 | value << 8`.
+        assert_eq!(OpTransport::Misc.set_input(Turbo), Some(0x50B));
+        assert_eq!(OpTransport::Misc.set_input(Quiet), Some(0x00B));
+        assert_eq!(OpTransport::Misc.mode(6), Some(Eco));
+        assert_eq!(OpTransport::Misc.mode(2), None);
+        assert_eq!(OpTransport::Misc.set_input(CoolBoost), None);
+        // APGe function 7: Normal 0, CoolBoost 1, Silent 2, Performance 3, Turbo 4; `7 | value << 16`.
+        assert_eq!(OpTransport::Apge.set_input(Quiet), Some(0x2_0007));
+        assert_eq!(OpTransport::Apge.set_input(CoolBoost), Some(0x1_0007));
+        assert_eq!(OpTransport::Apge.mode(0), Some(Balanced));
+        assert_eq!(OpTransport::Apge.set_input(Eco), None);
+        for t in [OpTransport::Misc, OpTransport::Apge] {
+            for (m, v) in t.table() {
+                assert_eq!((t.mode(*v), t.value(*m)), (Some(*m), Some(*v)));
+            }
+        }
+        // Misc 10: bit n = mode value n.
+        assert_eq!(misc_modes_offered(0b0111_0011), [Quiet, Balanced, Performance, Turbo, Eco]);
+        assert_eq!(misc_modes_offered(0b0001_0011), [Quiet, Balanced, Performance]);
+        assert_eq!(misc_modes_offered(0), []);
+        assert_eq!(misc_modes_offered(0b1000_1100), [], "values 2, 3 and 7 are not modes");
+        assert_eq!(Performance.label(), "Performance");
+    }
+
+    #[test]
+    fn apge_mode_bitmap_follows_the_interface_version() {
+        use OpMode::{Balanced, CoolBoost, Performance, Quiet, Turbo};
+        // The PT515-51 (2.68): byte 2 = 1, only CoolBoost: no mode selector.
+        assert_eq!(apge_modes_offered(0x1_0000, Some((2, 68))), [CoolBoost]);
+        // 2.62-2.75 only looks at bits 0-1.
+        assert_eq!(apge_modes_offered(0x0F_0000, Some((2, 70))), [Balanced, CoolBoost, Quiet]);
+        // From 2.76 (and when unknown) bits 1-3 are Silent, Performance, Turbo.
+        assert_eq!(apge_modes_offered(0x0E_0000, Some((2, 80))), [Balanced, Quiet, Performance, Turbo]);
+        assert_eq!(apge_modes_offered(0x0C_0000, None), [Balanced, Performance, Turbo]);
+        // Before 2.62 only CoolBoost (byte 1 == 1).
+        assert_eq!(apge_modes_offered(0x100, Some((2, 50))), [CoolBoost]);
+        assert_eq!(apge_modes_offered(0x0E_0000, Some((2, 50))), []);
+        // A failing status offers nothing.
+        assert_eq!(apge_modes_offered(0x0E_00E1, Some((2, 80))), []);
+    }
+
+    #[test]
+    fn mode_key_cycles_through_offered_modes() {
+        use OpMode::{Balanced, Eco, Performance, Quiet, Turbo};
+        let all = [Quiet, Balanced, Performance, Turbo, Eco];
+        // On AC: Balanced, Performance, Turbo, Quiet, around.
+        assert_eq!(next_op_mode(Some(Balanced), &all, true), Some(Performance));
+        assert_eq!(next_op_mode(Some(Performance), &all, true), Some(Turbo));
+        assert_eq!(next_op_mode(Some(Turbo), &all, true), Some(Quiet));
+        assert_eq!(next_op_mode(Some(Quiet), &all, true), Some(Balanced));
+        // Unknown or off-cycle current mode starts at Balanced.
+        assert_eq!(next_op_mode(None, &all, true), Some(Balanced));
+        assert_eq!(next_op_mode(Some(Eco), &all, true), Some(Balanced));
+        // On battery: Balanced and Eco, or Quiet without Eco.
+        assert_eq!(next_op_mode(Some(Balanced), &all, false), Some(Eco));
+        assert_eq!(next_op_mode(Some(Eco), &all, false), Some(Balanced));
+        assert_eq!(next_op_mode(Some(Balanced), &[Quiet, Balanced, Performance], false), Some(Quiet));
+        // Missing modes are skipped; nothing offered, nothing to go to.
+        assert_eq!(next_op_mode(Some(Balanced), &[Quiet, Balanced, Performance], true), Some(Performance));
+        assert_eq!(next_op_mode(Some(Performance), &[Quiet, Balanced, Performance], true), Some(Quiet));
+        assert_eq!(next_op_mode(Some(Balanced), &[], true), None);
+    }
+
+    #[test]
+    fn battery_and_logo_encodings() {
+        // The PT515-51's real answer: list 0, uReturn [1, 0]: not supported.
+        assert_eq!(decode_battery_limit(&[vec![0], vec![1, 0], vec![0; 5]]), None);
+        assert_eq!(decode_battery_limit(&[vec![3], vec![0, 0], vec![1, 0, 0, 0, 0]]), Some(true));
+        assert_eq!(decode_battery_limit(&[vec![1], vec![0, 0], vec![0; 5]]), Some(false));
+        assert_eq!(decode_battery_limit(&[vec![2], vec![0, 0], vec![1, 0, 0, 0, 0]]), None, "calibration only");
+        assert_eq!(decode_battery_limit(&[vec![1], vec![0, 1], vec![1; 5]]), None);
+        assert_eq!(decode_battery_limit(&[vec![1], vec![0, 0]]), None);
+        assert_eq!(battery_status_args(), [Arg::Int(1), Arg::Int(1), Arg::Bytes(vec![0, 0])]);
+        assert_eq!(battery_limit_args(true)[2], Arg::Int(1));
+        assert_eq!(battery_limit_args(false)[3], Arg::Bytes(vec![0; 5]));
+        // Logo: `1 | R << 8 | G << 16 | B << 24 | brightness << 32`, then `1 | behavior << 16`.
+        let c = Rgb::new(0x11, 0x22, 0x33);
+        assert_eq!(logo_color_input(c, LogoEffect::Static), 0x64_3322_1101);
+        assert_eq!(logo_color_input(c, LogoEffect::Off), 0x3322_1101);
+        assert_eq!(logo_behavior_input(LogoEffect::Static), 0x1_0001);
+        assert_eq!(logo_behavior_input(LogoEffect::Off), 0x1_0001);
+        assert_eq!(logo_behavior_input(LogoEffect::Breathing), 0x3_0001);
+        assert_eq!(logo_behavior_input(LogoEffect::Neon), 0x4_0001);
+        for (i, e) in (0..).zip(LogoEffect::ALL) {
+            assert_eq!(LogoEffect::from_u8(i), Some(e));
+        }
+        assert_eq!(LogoEffect::from_u8(4), None);
+    }
+
+    #[test]
+    fn direct_fan_speed_sends_the_percentage() {
+        assert_eq!(fan_speed_direct_input(0, 50), Some(0x3201));
+        assert_eq!(fan_speed_direct_input(3, 100), Some(0x6404));
+        assert_eq!(fan_speed_direct_input(4, 0), Some(0x0005));
+        assert_eq!(fan_speed_direct_input(0, 101), None);
+        // The calibrated form differs (50 % duty needs 60 % on the PT515-51's CPU fan).
+        assert_ne!(fan_speed_input(0, 50), fan_speed_direct_input(0, 50));
+    }
+
+    #[test]
     fn events() {
         assert_eq!(decode_event(&[7, 4, 0, 0, 0, 0, 0, 0]), Some(HwEvent::TurboKey));
         assert_eq!(decode_event(&[7, 4]), Some(HwEvent::TurboKey));
-        assert_eq!(decode_event(&[7, 5, 0]), Some(HwEvent::Other(7, 5)));
+        assert_eq!(decode_event(&[7, 5, 1]), Some(HwEvent::ModeKey));
+        assert_eq!(decode_event(&[7, 6, 0]), Some(HwEvent::Other(7, 6)));
         assert_eq!(decode_event(&[1, 0, 0]), Some(HwEvent::KbBacklightChanged));
         assert_eq!(decode_event(&[7]), None);
         assert_eq!(decode_event(&[]), None);
@@ -1658,8 +2010,9 @@ mod tests {
             // Chosen this session: shown until the restart, also when switched back.
             assert_eq!(next_gpu_mode(running, Some(GpuMode::Hybrid as u8)), GpuMode::Hybrid);
             assert_eq!(next_gpu_mode(running, Some(GpuMode::Discrete as u8)), GpuMode::Discrete);
+            assert_eq!(next_gpu_mode(running, Some(GpuMode::Auto as u8)), GpuMode::Auto);
             // A value that is not a GPU mode is ignored.
-            for bad in [0, 3, u8::MAX] {
+            for bad in [0, 4, u8::MAX] {
                 assert_eq!(next_gpu_mode(running, Some(bad)), running);
             }
         }

@@ -16,9 +16,9 @@ use crate::controller::{Capabilities, Controller, Error, TurboButton};
 use crate::eco_limits::WindowsEcoLimiter;
 use crate::protocol::{
     decode_event, format_sensor, is_predator_key, kb_timeout_label, next_gpu_mode, running_gpu_mode, usb_charge_label,
-    Direction, FanGroup, FanMode, GpuMode, GpuOc, HwEvent, KbBacklight, KbEffect, Rgb, Sensor, KB_BRIGHTNESS_STEP,
-    KB_MAX_BRIGHTNESS, KB_MAX_SPEED, KB_TIMEOUTS, KB_ZONES, SCAN_LAUNCH_APP1, SCAN_PREDATOR_KEY, USB_CHARGE_FLOORS,
-    VK_LAUNCH_APP1, VK_PREDATOR_KEY,
+    Direction, FanGroup, FanMode, GpuMode, GpuOc, HwEvent, KbBacklight, KbEffect, LogoEffect, Rgb, Sensor,
+    KB_BRIGHTNESS_STEP, KB_MAX_BRIGHTNESS, KB_MAX_SPEED, KB_TIMEOUTS, KB_ZONES, SCAN_LAUNCH_APP1, SCAN_PREDATOR_KEY,
+    USB_CHARGE_FLOORS, VK_LAUNCH_APP1, VK_PREDATOR_KEY,
 };
 use crate::settings;
 use crate::status_report;
@@ -105,6 +105,11 @@ const ID_KB_COLOR: i32 = 144;
 const ID_SENSOR: i32 = 150; // + index in Sensor::ALL
 const ID_STATUS: i32 = 160;
 const ID_DETECT: i32 = 161;
+const ID_OP_MODE: i32 = 170;
+const ID_BATTERY_LIMIT: i32 = 171;
+const ID_LOGO_EFFECT: i32 = 172;
+const ID_LOGO_COLOR: i32 = 173;
+const ID_EXPERIMENTAL: i32 = 174;
 // Tray menu items.
 const IDM_SHOW: usize = 200;
 const IDM_TURBO: usize = 201;
@@ -329,6 +334,20 @@ fn pack_row(x0: i32, items: &[(i32, bool)]) -> Vec<i32> {
 /// Height of a row: its tallest shown control, 0 when nothing in it is shown.
 fn row_height(items: &[(i32, bool)]) -> i32 {
     items.iter().filter(|(_, show)| *show).map(|(h, _)| *h).max().unwrap_or(0)
+}
+
+/// GPU modes the combo box offers, in its order: Automatic only where the firmware has it.
+fn gpu_modes(caps: &Capabilities) -> Vec<GpuMode> {
+    let mut modes = vec![GpuMode::Hybrid, GpuMode::Discrete];
+    if caps.gpu_auto {
+        modes.push(GpuMode::Auto);
+    }
+    modes
+}
+
+/// This laptop has a feature that needs Experimental to be changed (`Error::Experimental`).
+fn has_experimental(caps: &Capabilities) -> bool {
+    caps.op_transport.is_some() || caps.battery_limit || caps.logo || caps.gpu_auto
 }
 
 /// `debug.log` next to the settings, only when a file named `debug` exists there.
@@ -567,7 +586,13 @@ impl App {
     unsafe fn build_performance(&mut self, caps: &Capabilities, y: i32) -> i32 {
         let turbo = caps.has_turbo();
         let oc_levels = GpuOc::ALL.map(GpuOc::label);
-        let gpu_modes = [GpuMode::Hybrid.label(), GpuMode::Discrete.label()];
+        let gpu_modes: Vec<&str> = gpu_modes(caps).iter().map(|m| m.label()).collect();
+        let op_modes: Vec<&str> = caps.op_modes.iter().map(|m| m.label()).collect();
+        let has_op = caps.op_transport.is_some();
+        let firmware_mode = [
+            Ctl { kind: Kind::Label("Firmware mode"), id: -1, w: 90, show: has_op },
+            Ctl { kind: Kind::Combo(&op_modes), id: ID_OP_MODE, w: 140, show: has_op },
+        ];
         let modes = [
             Ctl { kind: Kind::Toggle("Turbo", true), id: ID_TURBO, w: 58, show: turbo },
             Ctl { kind: Kind::Toggle("Balanced", false), id: ID_BALANCED, w: 68, show: caps.fan_slots != 0 },
@@ -582,7 +607,7 @@ impl App {
             Ctl { kind: Kind::Combo(&gpu_modes), id: ID_GPU_MODE, w: 150, show: caps.gpu_mode },
             Ctl { kind: Kind::Label(""), id: ID_GPU_MODE_NOTE, w: 200, show: caps.gpu_mode },
         ];
-        self.section("Performance", y, &[&modes, &gpu_mode])
+        self.section("Performance", y, &[&modes, &firmware_mode, &gpu_mode])
     }
 
     /// Lighting effect and its options, zone colors, Win key and backlight timeout.
@@ -614,7 +639,13 @@ impl App {
             Ctl { kind: Kind::Label("Backlight off when idle"), id: -1, w: 136, show: caps.kb_timeout },
             Ctl { kind: Kind::Combo(&timeouts), id: ID_KB_TIMEOUT, w: 90, show: caps.kb_timeout },
         ];
-        self.section("Keyboard", y, &[&effect_row, &slider_row, &swatches, &keys_row])
+        let logo_effects = LogoEffect::ALL.map(LogoEffect::label);
+        let logo_row = [
+            Ctl { kind: Kind::Label("Logo"), id: -1, w: 44, show: caps.logo },
+            Ctl { kind: Kind::Combo(&logo_effects), id: ID_LOGO_EFFECT, w: 110, show: caps.logo },
+            Ctl { kind: Kind::Swatch("Logo color"), id: ID_LOGO_COLOR, w: 116, show: caps.logo },
+        ];
+        self.section("Keyboard", y, &[&effect_row, &slider_row, &swatches, &keys_row, &logo_row])
     }
 
     /// Boot animation and USB charging when off.
@@ -626,7 +657,19 @@ impl App {
             Ctl { kind: Kind::Label("USB charging when off"), id: -1, w: 128, show: caps.usb_charge },
             Ctl { kind: Kind::Combo(&floors), id: ID_USB_CHARGE, w: 94, show: caps.usb_charge },
         ];
-        self.section("System", y, &[&row])
+        let battery = [Ctl {
+            kind: Kind::Check("Battery charge limit (stop at 80%)"),
+            id: ID_BATTERY_LIMIT,
+            w: 260,
+            show: caps.battery_limit,
+        }];
+        let experimental = [Ctl {
+            kind: Kind::Check("Experimental features (untested on this model)"),
+            id: ID_EXPERIMENTAL,
+            w: 320,
+            show: has_experimental(caps),
+        }];
+        self.section("System", y, &[&row, &battery, &experimental])
     }
 
     /// Reflect controller state in the controls without triggering handlers.
@@ -663,12 +706,20 @@ impl App {
         self.set_combo_sel(ID_KB_TIMEOUT, timeout);
         let usb = USB_CHARGE_FLOORS.iter().position(|&f| f == s.usb_charge).unwrap_or(usize::MAX);
         self.set_combo_sel(ID_USB_CHARGE, usb);
-        let gpu_mode = match self.gpu_mode_next {
-            Some(GpuMode::Hybrid) => 0,
-            Some(GpuMode::Discrete) => 1,
-            None => usize::MAX,
-        };
+        let modes = gpu_modes(&self.ctl.caps);
+        let gpu_mode = self.gpu_mode_next.and_then(|m| modes.iter().position(|x| *x == m)).unwrap_or(usize::MAX);
         self.set_combo_sel(ID_GPU_MODE, gpu_mode);
+        // Firmware-kept state and the features that need Experimental.
+        let experimental = s.experimental;
+        self.set_checked(ID_EXPERIMENTAL, experimental);
+        let caps = &self.ctl.caps;
+        let op = self.ctl.op_mode.and_then(|m| caps.op_modes.iter().position(|x| *x == m)).unwrap_or(usize::MAX);
+        self.set_combo_sel(ID_OP_MODE, op);
+        self.set_checked(ID_BATTERY_LIMIT, self.ctl.battery_limit_on);
+        self.set_combo_sel(ID_LOGO_EFFECT, s.logo_effect as usize);
+        for id in [ID_OP_MODE, ID_BATTERY_LIMIT, ID_LOGO_EFFECT, ID_LOGO_COLOR] {
+            let _ = EnableWindow(item(self.hwnd, id), experimental);
+        }
         // The note is hidden on models without a GPU mode switch.
         let note = match self.gpu_mode_next {
             Some(next) if next != self.gpu_mode_running => format!("Restart to switch to {}", next.label()),
@@ -691,7 +742,7 @@ impl App {
                 let _ = EnableWindow(item(self.hwnd, row_id(ID_ZONE, z)), effect == KbEffect::Static);
             }
         }
-        for id in (ID_ZONE..row_id(ID_ZONE, KB_ZONES)).chain([ID_KB_COLOR]) {
+        for id in (ID_ZONE..row_id(ID_ZONE, KB_ZONES)).chain([ID_KB_COLOR, ID_LOGO_COLOR]) {
             let _ = InvalidateRect(Some(item(self.hwnd, id)), None, true);
         }
         self.syncing = false;
@@ -938,7 +989,8 @@ impl App {
 
     /// GPU mode (MUX) from the combo box: confirm, write, optionally restart.
     unsafe fn change_gpu_mode(&mut self) {
-        let m = if self.combo_sel(ID_GPU_MODE) == 0 { GpuMode::Hybrid } else { GpuMode::Discrete };
+        let modes = gpu_modes(&self.ctl.caps);
+        let Some(&m) = usize::try_from(self.combo_sel(ID_GPU_MODE)).ok().and_then(|i| modes.get(i)) else { return };
         if Some(m) == self.gpu_mode_next {
             return;
         }
@@ -950,6 +1002,7 @@ impl App {
             GpuMode::Discrete => {
                 "The NVIDIA GPU drives the screen directly: best game performance, shorter battery life."
             }
+            GpuMode::Auto => "The firmware chooses between the two GPUs.",
         };
         let text = format!(
             "Switch the GPU mode to {}?\n\n{detail}\n\nThe change takes effect after a restart.\n\n\
@@ -1153,6 +1206,51 @@ impl App {
                     self.done(r, &format!("Effect color: {}", c.to_hex()));
                 }
             }
+            _ => self.on_newer_feature_command(id, code),
+        }
+    }
+
+    /// `WM_COMMAND` from the controls of the newer-firmware features (operating modes, charge
+    /// limit, logo) and the Experimental switch that unlocks them.
+    unsafe fn on_newer_feature_command(&mut self, id: i32, code: u32) {
+        match id {
+            ID_OP_MODE if code == CBN_SELCHANGE_ => {
+                let sel = usize::try_from(self.combo_sel(ID_OP_MODE)).ok();
+                if let Some(&mode) = sel.and_then(|i| self.ctl.caps.op_modes.get(i)) {
+                    let r = self.ctl.set_op_mode(mode);
+                    self.done(r, &format!("Firmware mode: {}", mode.label()));
+                }
+            }
+            ID_BATTERY_LIMIT if code == BN_CLICKED_ => {
+                let on = self.is_checked(ID_BATTERY_LIMIT);
+                let r = self.ctl.set_battery_limit(on);
+                self.done(
+                    r,
+                    if on { "Battery charge limit on: charging stops at 80%" } else { "Battery charge limit off" },
+                );
+            }
+            ID_LOGO_EFFECT if code == CBN_SELCHANGE_ => {
+                let sel = usize::try_from(self.combo_sel(ID_LOGO_EFFECT)).ok();
+                if let Some(&effect) = sel.and_then(|i| LogoEffect::ALL.get(i)) {
+                    let r = self.ctl.set_logo(effect, self.ctl.settings.logo_color);
+                    self.done(r, &format!("Logo: {}", effect.label()));
+                }
+            }
+            ID_LOGO_COLOR if code == BN_CLICKED_ => {
+                if let Some(c) = self.pick_color(self.ctl.settings.logo_color) {
+                    let r = self.ctl.set_logo(self.ctl.settings.logo_effect, c);
+                    self.done(r, &format!("Logo color: {}", c.to_hex()));
+                }
+            }
+            ID_EXPERIMENTAL if code == BN_CLICKED_ => {
+                self.ctl.settings.experimental = self.is_checked(ID_EXPERIMENTAL);
+                let msg = if self.ctl.settings.experimental {
+                    "Experimental features on: they follow Acer's own code but were never tested on this model"
+                } else {
+                    "Experimental features off"
+                };
+                self.done(Ok(()), msg);
+            }
             _ => {}
         }
     }
@@ -1207,6 +1305,7 @@ impl App {
         let zone = i32::try_from(dis.CtlID).ok().and_then(|id| row_index(id, ID_ZONE, KB_ZONES));
         let color = match zone {
             Some(z) => self.ctl.settings.zones[z],
+            None if i32::try_from(dis.CtlID) == Ok(ID_LOGO_COLOR) => self.ctl.settings.logo_color,
             None => self.ctl.settings.kb.color,
         };
         let disabled = dis.itemState.0 & ODS_DISABLED.0 != 0;
@@ -1251,6 +1350,9 @@ impl App {
         }
         // The firmware may reset fans/lighting across sleep; put the user's settings back.
         // Settings the firmware owns are read instead.
+        if resumed {
+            self.ctl.refresh_firmware_state();
+        }
         if resumed && self.has_saved_settings {
             if self.ctl.sync_firmware_owned() {
                 let _ = settings::save(&self.ctl.settings);
@@ -1273,10 +1375,20 @@ impl App {
     /// `WM_APP_HWEVENT`: an `APGeEvent` from the event thread.
     unsafe fn on_hw_event(&mut self, detail0: u8, detail1: u8) {
         match decode_event(&[detail0, detail1]) {
+            // On laptops with operating modes the firmware leaves the mode key to the app.
+            Some(HwEvent::TurboKey | HwEvent::ModeKey) if self.ctl.caps.op_transport.is_some() => {
+                let r = self.ctl.mode_key(power_status().0);
+                let msg = match &r {
+                    Ok(m) => format!("Firmware mode: {} (mode key)", m.label()),
+                    Err(e) => e.to_string(),
+                };
+                self.notify_if_hidden(&msg);
+                self.done(r.map(drop), &msg);
+            }
             Some(HwEvent::TurboKey) if self.ctl.settings.turbo_button => self.on_turbo_button(),
             Some(HwEvent::Other(a, b)) => self.set_status(&format!("Hotkey event {a}/{b} (not handled)")),
             // TurboKey here: the user turned "Watch Turbo button" off.
-            Some(HwEvent::TurboKey | HwEvent::KbBacklightChanged) | None => {}
+            Some(HwEvent::TurboKey | HwEvent::ModeKey | HwEvent::KbBacklightChanged) | None => {}
         }
     }
 }
@@ -1568,6 +1680,7 @@ fn start_controller(wmi: Wmi) -> (Controller<Wmi>, bool, String) {
         None => ctl.read_state(),
     };
     ctl.prime_mode_curve();
+    ctl.refresh_firmware_state();
     // Boot animation and LCD overdrive may have been changed in BIOS setup, USB charging in
     // Acer Care Center: show what the firmware holds (and remember it) instead of
     // overwriting it with the saved value.
@@ -1718,7 +1831,13 @@ pub fn run(mode: StartMode) -> i32 {
         let a = &mut *app;
         // Not the firmware's value: it reads Discrete after every start on the PT515-51.
         if a.ctl.caps.gpu_mode {
-            a.gpu_mode_next = Some(next_gpu_mode(a.gpu_mode_running, pending_gpu_mode()));
+            let pending = pending_gpu_mode();
+            // Firmware in Automatic reports it (misc 2 = 3); the running mode can't tell.
+            a.gpu_mode_next = Some(if a.ctl.caps.gpu_auto && pending.is_none() {
+                GpuMode::Auto
+            } else {
+                next_gpu_mode(a.gpu_mode_running, pending)
+            });
         }
         a.build();
         a.sync();
@@ -1783,6 +1902,11 @@ mod tests {
             ID_KB_COLOR,
             ID_STATUS,
             ID_DETECT,
+            ID_OP_MODE,
+            ID_BATTERY_LIMIT,
+            ID_LOGO_EFFECT,
+            ID_LOGO_COLOR,
+            ID_EXPERIMENTAL,
         ]);
         ids.extend((0..KB_ZONES).map(|z| row_id(ID_ZONE, z)));
         ids.extend((0..Sensor::ALL.len()).map(|i| row_id(ID_SENSOR, i)));

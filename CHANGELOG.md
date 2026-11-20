@@ -15,6 +15,17 @@
 - **Changed:** every firmware call now sends its value in the type the BIOS declares for it,
   read from the WMI class at run time. Newer Acer firmware changed some of these types, which made
   those calls fail.
+- **Added, for newer Predator and Nitro laptops:** firmware operating modes (Quiet, Balanced,
+  Performance, Turbo, Eco) with the mode key, the battery charge limit (stop at 80 %), the lid
+  logo's colour and effect, and the Automatic GPU mode. They appear only on laptops whose
+  firmware has them. Their encodings come from Acer's own software and an independent tool but
+  were never tested on such a laptop, so changing them needs **Experimental features** (in
+  System), which is off by default.
+- **Fixed:** on laptops whose firmware reports no fan duty (Compal and Quanta boards), a Custom
+  fan speed is now sent as the plain percentage those firmwares expect, not through the
+  PT515-51's calibration. A laptop whose GPU switch is set to Automatic no longer loses the GPU
+  mode setting. On firmware from interface 2.86 the Turbo LED is left to the firmware, whose
+  newer LED call the app can't drive yet.
 
 ## 0.2.3 (2026-11-07)
 

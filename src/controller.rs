@@ -19,16 +19,19 @@
 
 use crate::fan_curve::{FanCurve, FanTrack};
 use crate::protocol::{
-    byte, check, coolboost_set_input, decode_coolboost, decode_duty, decode_fan_mode, decode_kb_timeout,
-    decode_lcd_overdrive, decode_misc, decode_rgb, decode_sensor, decode_turbo_led, decode_usb_charge, decode_win_key,
-    fan_behavior_input, fan_speed_input, kb_backlight_payload, kb_timeout_set_input, lcd_overdrive_set_input,
-    misc_input, rgb_zone_input, usb_charge_set_input, win_key_set_input, Arg, FanGroup, FanMode, FirmwareError,
-    GpuMode, GpuOc, KbBacklight, KbEffect, Method, MiscSetting, Rgb, Sensor, COOLBOOST_GET, FAN_SLOTS,
-    KB_MAX_BRIGHTNESS, KB_MAX_SPEED, KB_TIMEOUTS, KB_TIMEOUT_GET, KB_ZONES, LAUNCH_MANAGER_OFF, LAUNCH_MANAGER_ON,
-    PROFILE_GET, TURBO_LED_ID, TURBO_LED_OFF, TURBO_LED_ON, USB_CHARGE_FLOORS, USB_CHARGE_GET, VALID_TEMP_C,
+    apge_modes_offered, battery_limit_args, battery_status_args, byte, check, coolboost_set_input,
+    decode_battery_limit, decode_coolboost, decode_duty, decode_fan_mode, decode_kb_timeout, decode_lcd_overdrive,
+    decode_misc, decode_rgb, decode_sensor, decode_turbo_led, decode_usb_charge, decode_win_key, fan_behavior_input,
+    fan_speed_direct_input, fan_speed_input, kb_backlight_payload, kb_timeout_set_input, lcd_overdrive_set_input,
+    logo_behavior_input, logo_color_input, misc_input, misc_modes_offered, next_op_mode, rgb_zone_input,
+    usb_charge_set_input, win_key_set_input, Arg, FanGroup, FanMode, FirmwareError, GpuMode, GpuOc, KbBacklight,
+    KbEffect, LogoEffect, Method, MiscSetting, OpMode, OpTransport, Rgb, Sensor, COOLBOOST_GET, DUST_DEFENDER_GET,
+    FAN_SLOTS, GPU_MODE_ACCEPTED, KB_MAX_BRIGHTNESS, KB_MAX_SPEED, KB_TIMEOUTS, KB_TIMEOUT_GET, KB_ZONES,
+    LAUNCH_MANAGER_OFF, LAUNCH_MANAGER_ON, LIGHT_BAR_ID, LOGO_ID, PROFILE_GET, TURBO_LED_ID, TURBO_LED_OFF,
+    TURBO_LED_ON, USB_CHARGE_FLOORS, USB_CHARGE_GET, VALID_TEMP_C,
 };
 use crate::settings::Settings;
-use crate::smbios::AcerSmbios;
+use crate::smbios::{AcerSmbios, ENTRY_LIGHT_BAR};
 use std::fmt;
 
 /// Everything a controller operation can fail with.
@@ -46,6 +49,9 @@ pub enum Error {
     NotPresent(&'static str),
     /// A Windows setting (power plan) could not be changed.
     Os(String),
+    /// The feature's write encoding comes from Acer's code and another tool, but was never tested
+    /// on real hardware here; it needs `Settings::experimental`.
+    Experimental(&'static str),
 }
 
 impl fmt::Display for Error {
@@ -57,6 +63,9 @@ impl fmt::Display for Error {
             Error::NeedsAc => f.write_str("Overclocking needs the AC adapter and at least 40% battery"),
             Error::NotPresent(what) => write!(f, "{what} is not available on this model"),
             Error::Os(m) => write!(f, "Windows: {m}"),
+            Error::Experimental(what) => {
+                write!(f, "{what} is untested on this model: turn on Experimental features to change it")
+            }
         }
     }
 }
@@ -152,13 +161,31 @@ pub struct Capabilities {
     /// Acer's OEM SMBIOS structures (gaming-interface version, keyboard type, ...); empty when the
     /// table can't be read.
     pub smbios: AcerSmbios,
+    /// Firmware operating modes (newer laptops) and how to switch them; empty / `None` without.
+    pub op_modes: Vec<OpMode>,
+    pub op_transport: Option<OpTransport>,
+    /// The GPU mode switch has an Automatic setting (misc 2 reads 3).
+    pub gpu_auto: bool,
+    /// Charge limit (health mode, 80 %) is supported.
+    pub battery_limit: bool,
+    /// Lid or keyboard logo lighting (`SetGamingLEDColor`).
+    pub logo: bool,
+    /// EC light bar present (SMBIOS `0x17` = 1 and `GetGamingLED(0x10)` answers). Reported only:
+    /// its write encodings are not confirmed by two sources.
+    pub light_bar: bool,
+    /// Dust Defender fan cleaning (`GetFunction(0x107)`). Reported only, for the same reason.
+    pub dust_defender: bool,
 }
 
 impl Capabilities {
     /// Probe the machine with Get* calls only. A feature counts as present when its read
     /// succeeds and decodes; any failure (including WMI being down) means absent.
     pub fn detect<B: Backend + ?Sized>(b: &B) -> Capabilities {
-        let mut c = Capabilities::default();
+        // SMBIOS first: several probes below depend on the gaming-interface version.
+        let mut c = Capabilities {
+            smbios: b.smbios().map(|t| AcerSmbios::parse(&t)).unwrap_or_default(),
+            ..Capabilities::default()
+        };
         for slot in 0..FAN_SLOTS {
             let mode = query(b, Method::GetGamingFanBehavior, 1 << slot, |o| decode_fan_mode(slot, o));
             if let Ok(Some(_)) = mode {
@@ -181,24 +208,59 @@ impl Capabilities {
             }
         }
         let ok = |m, input| exec(b, m, input).is_ok();
-        c.turbo_led = ok(Method::GetGamingLed, TURBO_LED_ID);
+        // From interface 2.86 `SetGamingLED` takes a byte array whose Turbo-LED layout is not
+        // confirmed; there the LED is left to the firmware.
+        c.turbo_led = ok(Method::GetGamingLed, TURBO_LED_ID) && !c.smbios.at_least(2, 86);
         c.turbo_flag = ok(Method::GetGamingMiscSetting, MiscSetting::Turbo as u64);
         c.gpu_oc = ok(Method::GetGamingMiscSetting, MiscSetting::GpuOc as u64);
         c.lcd_overdrive = query(b, Method::GetGamingProfile, PROFILE_GET, decode_lcd_overdrive).is_ok();
         c.boot_animation = ok(Method::GetGamingMiscSetting, MiscSetting::BootAnimation as u64);
         c.kb_timeout = query(b, Method::ApgeGetFunction, KB_TIMEOUT_GET, decode_kb_timeout).is_ok();
         c.usb_charge = query(b, Method::ApgeGetFunction, USB_CHARGE_GET, decode_usb_charge).is_ok();
-        // Same test as PredatorSense's Get_GPUMode_Support: misc 2 reads 1 or 2.
-        c.gpu_mode = query(b, Method::GetGamingMiscSetting, MiscSetting::GpuMode as u64, decode_misc)
+        // PredatorSense's Get_GPUMode_Support: misc 2 reads 1 or 2; newer firmware also 3 (Auto).
+        let gpu_mode = query(b, Method::GetGamingMiscSetting, MiscSetting::GpuMode as u64, decode_misc)
             .ok()
-            .and_then(GpuMode::from_u8)
-            .is_some();
+            .and_then(GpuMode::from_u8);
+        c.gpu_mode = gpu_mode.is_some();
+        c.gpu_auto = gpu_mode == Some(GpuMode::Auto);
         c.coolboost = query(b, Method::ApgeGetFunction, COOLBOOST_GET, decode_coolboost).is_ok();
         c.win_key = query(b, Method::GetGamingProfile, PROFILE_GET, decode_win_key).is_ok();
         // Lighting effects ride on the same firmware block as the zone colors.
         c.kb_effects = c.zones != 0;
-        c.smbios = b.smbios().map(|t| AcerSmbios::parse(&t)).unwrap_or_default();
+        c.detect_op_modes(b);
+        c.battery_limit = b
+            .call_args(Method::GetBatteryHealthControlStatus, &battery_status_args())
+            .ok()
+            .and_then(|outs| decode_battery_limit(&outs))
+            .is_some();
+        c.logo = ok(Method::GetGamingLedBehavior, LOGO_ID);
+        c.light_bar = c.smbios.entry(ENTRY_LIGHT_BAR) == Some(1) && ok(Method::GetGamingLed, LIGHT_BAR_ID);
+        c.dust_defender = b.call(Method::ApgeGetFunction, DUST_DEFENDER_GET).is_ok_and(|out| {
+            byte(out, 0) == 0 && if c.smbios.at_least(2, 62) { byte(out, 3) == 1 } else { byte(out, 1) == 1 }
+        });
         c
+    }
+
+    /// Operating modes: misc 11 when it holds a known mode (offered set from misc 10's mask, else
+    /// the Compal set Quiet/Balanced/Performance), otherwise `GetFunction(7)` when it offers more
+    /// than CoolBoost. On the APGe transport CoolBoost becomes one of the modes, so the separate
+    /// CoolBoost switch is dropped.
+    fn detect_op_modes<B: Backend + ?Sized>(&mut self, b: &B) {
+        let misc = |idx: MiscSetting| query(b, Method::GetGamingMiscSetting, idx as u64, decode_misc).ok();
+        if misc(MiscSetting::OpMode).and_then(|v| OpTransport::Misc.mode(v)).is_some() {
+            let offered = misc(MiscSetting::OpModeCapability).map(misc_modes_offered).unwrap_or_default();
+            self.op_modes =
+                if offered.is_empty() { vec![OpMode::Quiet, OpMode::Balanced, OpMode::Performance] } else { offered };
+            self.op_transport = Some(OpTransport::Misc);
+            return;
+        }
+        let Ok(out) = b.call(Method::ApgeGetFunction, 7) else { return };
+        let offered = apge_modes_offered(out, self.smbios.version);
+        if offered.iter().any(|m| matches!(m, OpMode::Quiet | OpMode::Performance | OpMode::Turbo)) {
+            self.op_modes = offered;
+            self.op_transport = Some(OpTransport::Apge);
+            self.coolboost = false;
+        }
     }
 
     /// Fan-behavior slot `slot` has a fan.
@@ -365,6 +427,10 @@ pub struct Controller<B: Backend> {
     pub curve_fell_back_to_auto: bool,
     /// Curve state per fan group (smoothed temperature, current speed).
     pub tracks: [FanTrack; 2],
+    /// Firmware operating mode last read or set (`refresh_firmware_state`).
+    pub op_mode: Option<OpMode>,
+    /// Charge limit on, last read or set.
+    pub battery_limit_on: bool,
 }
 
 impl<B: Backend> Controller<B> {
@@ -379,7 +445,113 @@ impl<B: Backend> Controller<B> {
             limiter: Box::new(NoEcoLimiter),
             curve_fell_back_to_auto: false,
             tracks: Default::default(),
+            op_mode: None,
+            battery_limit_on: false,
         }
+    }
+
+    /// Fail unless the user turned on Experimental features (see `Error::Experimental`).
+    fn require_experimental(&self, what: &'static str) -> Result<()> {
+        if self.settings.experimental {
+            Ok(())
+        } else {
+            Err(Error::Experimental(what))
+        }
+    }
+
+    /// Read the firmware-kept state the app shows but doesn't store: the operating mode and the
+    /// charge limit (start, resume, after a mode-key event). Read-only.
+    pub fn refresh_firmware_state(&mut self) {
+        self.op_mode = self.caps.op_transport.and_then(|t| {
+            let value = match t {
+                OpTransport::Misc => {
+                    query(&self.hw, Method::GetGamingMiscSetting, MiscSetting::OpMode as u64, decode_misc)
+                }
+                OpTransport::Apge => query(&self.hw, Method::ApgeGetFunction, 0x207, |o| check(o).map(|v| byte(v, 0))),
+            };
+            value.ok().and_then(|v| t.mode(v))
+        });
+        if self.caps.battery_limit {
+            self.battery_limit_on = self
+                .hw
+                .call_args(Method::GetBatteryHealthControlStatus, &battery_status_args())
+                .ok()
+                .and_then(|outs| decode_battery_limit(&outs))
+                .unwrap_or(false);
+        }
+    }
+
+    /// Switch the firmware operating mode (laptops with `op_transport`). Experimental.
+    ///
+    /// # Errors
+    /// `Error::NotPresent` when the laptop has no such mode, `Error::Experimental` unless enabled,
+    /// or a firmware or WMI failure.
+    pub fn set_op_mode(&mut self, mode: OpMode) -> Result<()> {
+        let t = self.caps.op_transport.ok_or(Error::NotPresent("Operating modes"))?;
+        if !self.caps.op_modes.contains(&mode) {
+            return Err(Error::NotPresent("This operating mode"));
+        }
+        self.require_experimental("Switching operating modes")?;
+        let input = t.set_input(mode).ok_or(Error::NotPresent("This operating mode"))?;
+        let method = match t {
+            OpTransport::Misc => Method::SetGamingMiscSetting,
+            OpTransport::Apge => Method::ApgeSetFunction,
+        };
+        exec(&self.hw, method, input)?;
+        self.op_mode = Some(mode);
+        Ok(())
+    }
+
+    /// The mode key on laptops with operating modes, where the firmware leaves switching to the
+    /// app: go to the next mode for the power source (`next_op_mode`). Returns the new mode.
+    ///
+    /// # Errors
+    /// As `set_op_mode`; `Error::NotPresent` when there is no mode to go to.
+    pub fn mode_key(&mut self, on_ac: bool) -> Result<OpMode> {
+        let next =
+            next_op_mode(self.op_mode, &self.caps.op_modes, on_ac).ok_or(Error::NotPresent("Operating modes"))?;
+        self.set_op_mode(next).map(|()| next)
+    }
+
+    /// Charge limit (health mode: stop charging at 80 %) on or off. Experimental.
+    ///
+    /// # Errors
+    /// `Error::NotPresent` without the feature, `Error::Experimental` unless enabled, or a firmware
+    /// or WMI failure (a non-zero `uReturn` as `Error::Hw`).
+    pub fn set_battery_limit(&mut self, on: bool) -> Result<()> {
+        if !self.caps.battery_limit {
+            return Err(Error::NotPresent("Battery charge limit"));
+        }
+        self.require_experimental("The battery charge limit")?;
+        let outs = self.hw.call_args(Method::SetBatteryHealthControl, &battery_limit_args(on))?;
+        match outs.first().and_then(|r| r.first()) {
+            Some(0) => {
+                self.battery_limit_on = on;
+                Ok(())
+            }
+            other => {
+                let code = other.and_then(|&c| u8::try_from(c).ok()).unwrap_or(0xFF);
+                Err(Error::Hw(Method::SetBatteryHealthControl, FirmwareError::Status(code)))
+            }
+        }
+    }
+
+    /// Logo lighting effect and colour (kept in the settings: the firmware can't report them).
+    /// Experimental.
+    ///
+    /// # Errors
+    /// `Error::NotPresent` without a logo, `Error::Experimental` unless enabled, or a firmware or
+    /// WMI failure; the settings are left as they were.
+    pub fn set_logo(&mut self, effect: LogoEffect, color: Rgb) -> Result<()> {
+        if !self.caps.logo {
+            return Err(Error::NotPresent("Logo lighting"));
+        }
+        self.require_experimental("Logo lighting")?;
+        exec(&self.hw, Method::SetGamingLedColor, logo_color_input(color, effect))?;
+        exec(&self.hw, Method::SetGamingLedBehavior, logo_behavior_input(effect))?;
+        self.settings.logo_effect = effect;
+        self.settings.logo_color = color;
+        Ok(())
     }
 
     /// Fan curve of the active Balanced/Eco mode (Turbo overrides both).
@@ -528,10 +700,12 @@ impl<B: Backend> Controller<B> {
     }
 
     /// Set the Custom speed of every fan in group `g`: each fan has its own speed id (the GPU
-    /// group has two fans).
+    /// group has two fans). The PT515-51 calibration applies where the firmware reports fan duty;
+    /// other firmware takes the percentage as is.
     fn send_fan_speed(&self, g: FanGroup, duty: u8) -> Result<()> {
+        let encode = if self.caps.fan_duty.is_empty() { fan_speed_direct_input } else { fan_speed_input };
         for slot in self.caps.group_slots(g) {
-            let input = fan_speed_input(slot, duty).ok_or(Error::Range("fan speed"))?;
+            let input = encode(slot, duty).ok_or(Error::Range("fan speed"))?;
             exec(&self.hw, Method::SetGamingFanSpeed, input)?;
         }
         Ok(())
@@ -926,7 +1100,16 @@ impl<B: Backend> Controller<B> {
         if !self.caps.gpu_mode {
             return Err(Error::NotPresent("GPU mode switch"));
         }
-        exec(&self.hw, Method::SetGamingMiscSetting, misc_input(MiscSetting::GpuMode, m as u8)).map(drop)
+        if m == GpuMode::Auto {
+            if !self.caps.gpu_auto {
+                return Err(Error::NotPresent("Automatic GPU mode"));
+            }
+            self.require_experimental("Automatic GPU mode")?;
+        }
+        match exec(&self.hw, Method::SetGamingMiscSetting, misc_input(MiscSetting::GpuMode, m as u8)) {
+            Ok(_) | Err(Error::Hw(_, FirmwareError::Status(GPU_MODE_ACCEPTED))) => Ok(()),
+            Err(e) => Err(e),
+        }
     }
 
     /// The Turbo button makes the firmware flip its turbo flag (misc 1) and GPU level (misc 5)
@@ -1346,10 +1529,18 @@ pub mod mock {
                 ((Method::GetGamingSysInfo, 0xC01), 0x2600),
                 ((Method::GetGamingSysInfo, 0x1001), 0x1300),
                 ((Method::GetGamingSysInfo, 0x1101), 0x1200),
+                // From its detect report: no operating modes (misc 10/11 invalid), no logo, no
+                // light bar, APGe function 7 offers only CoolBoost, no Dust Defender.
+                ((Method::GetGamingMiscSetting, 0xA), 0x2),
+                ((Method::GetGamingMiscSetting, 0xB), 0x2),
+                ((Method::GetGamingLedBehavior, 0x1), 0x1),
+                ((Method::GetGamingLed, 0x10), 0x1),
+                ((Method::ApgeGetFunction, 0x7), 0x1_0000),
+                ((Method::ApgeGetFunction, 0x107), 0x0),
             ];
             m.replies.borrow_mut().extend(r);
-            // SMBIOS 0xAC: gaming interface 2.63 (the MOF's version), keyboard area 3 zones.
-            *m.smbios.borrow_mut() = Some(vec![0xAC, 9, 0, 0, 2, 63, 0x08, 3, 0, 0, 0]);
+            // SMBIOS 0xAC as read from the laptop: gaming interface 2.68, keyboard area 3 zones.
+            *m.smbios.borrow_mut() = Some(vec![0xAC, 9, 0, 0, 2, 68, 0x08, 3, 0, 0, 0]);
             m
         }
 
@@ -1450,6 +1641,156 @@ mod tests {
 
     const ALL_AUTO: u64 = 0x19 | (0b01_01_00_00_01 << 16);
     const ALL_MAX: u64 = 0x19 | (0b10_10_00_00_10 << 16);
+
+    /// A controller over `hw` (detected), with Experimental features `experimental`.
+    fn ctl_on(hw: Mock, experimental: bool) -> Controller<Mock> {
+        let caps = Capabilities::detect(&hw);
+        hw.take();
+        hw.args_calls.borrow_mut().clear();
+        let settings = Settings { experimental, ..Settings::default() };
+        let mut c = Controller::new(hw, caps, settings);
+        c.refresh_firmware_state();
+        c.hw.take();
+        c
+    }
+
+    /// A Compal/Quanta-style laptop: misc 11 holds the mode (Balanced), misc 10 offers Quiet,
+    /// Balanced, Performance, Turbo and Eco, the logo answers, the charge limit is supported (off),
+    /// interface 2.94.
+    fn modes_laptop() -> Mock {
+        let hw = Mock::pt515();
+        hw.replies.borrow_mut().extend([
+            ((GetGamingMiscSetting, 0xB), 0x100),
+            ((GetGamingMiscSetting, 0xA), 0x7300),
+            ((GetGamingLedBehavior, 0x1), 0x0),
+        ]);
+        hw.args_replies.borrow_mut().insert(GetBatteryHealthControlStatus, vec![vec![3], vec![0, 0], vec![0; 5]]);
+        hw.args_replies.borrow_mut().insert(SetBatteryHealthControl, vec![vec![0], vec![0]]);
+        *hw.smbios.borrow_mut() = Some(vec![0xAC, 9, 0, 0, 2, 94, 0x08, 4, 0, 0, 0]);
+        hw
+    }
+
+    #[test]
+    fn pt515_has_none_of_the_newer_features() {
+        let c = ctl();
+        assert_eq!((c.caps.op_modes.len(), c.caps.op_transport), (0, None));
+        assert!(!c.caps.battery_limit && !c.caps.logo && !c.caps.light_bar && !c.caps.dust_defender);
+        assert!(!c.caps.gpu_auto);
+        // Its CoolBoost and Turbo LED stay (interface 2.68 < 2.86).
+        assert!(c.caps.coolboost && c.caps.turbo_led);
+        assert_eq!(c.caps.smbios.version, Some((2, 68)));
+    }
+
+    #[test]
+    fn misc_operating_modes_are_detected_and_need_experimental() {
+        use OpMode::{Balanced, Eco, Performance, Quiet, Turbo};
+        let mut c = ctl_on(modes_laptop(), false);
+        assert_eq!(c.caps.op_transport, Some(OpTransport::Misc));
+        assert_eq!(c.caps.op_modes, [Quiet, Balanced, Performance, Turbo, Eco]);
+        assert_eq!(c.op_mode, Some(Balanced));
+        // Interface 2.94: the Turbo LED's byte-array setter is left alone.
+        assert!(!c.caps.turbo_led);
+        assert_eq!(c.set_op_mode(Turbo), Err(Error::Experimental("Switching operating modes")));
+        assert_eq!(c.hw.sets(), []);
+
+        let mut c = ctl_on(modes_laptop(), true);
+        c.set_op_mode(Turbo).unwrap();
+        assert_eq!(c.hw.sets(), [(SetGamingMiscSetting, 0x50B)]);
+        assert_eq!(c.op_mode, Some(Turbo));
+        assert_eq!(c.set_op_mode(OpMode::CoolBoost), Err(Error::NotPresent("This operating mode")));
+        // The mode key goes to the next mode for the power source.
+        assert_eq!(c.mode_key(true), Ok(Quiet));
+        assert_eq!(c.mode_key(false), Ok(Balanced));
+        assert_eq!(c.mode_key(false), Ok(Eco));
+        assert_eq!(c.hw.sets().len(), 3);
+    }
+
+    #[test]
+    fn misc_modes_without_a_mask_offer_the_compal_set() {
+        let hw = modes_laptop();
+        hw.replies.borrow_mut().insert((GetGamingMiscSetting, 0xA), 0x1);
+        let c = ctl_on(hw, true);
+        assert_eq!(c.caps.op_modes, [OpMode::Quiet, OpMode::Balanced, OpMode::Performance]);
+    }
+
+    #[test]
+    fn apge_operating_modes_replace_the_coolboost_switch() {
+        let hw = Mock::pt515();
+        hw.replies.borrow_mut().extend([((ApgeGetFunction, 0x7), 0x0E_0000), ((ApgeGetFunction, 0x207), 0x300)]);
+        *hw.smbios.borrow_mut() = Some(vec![0xAC, 6, 0, 0, 2, 80, 0, 0]);
+        let mut c = ctl_on(hw, true);
+        assert_eq!(c.caps.op_transport, Some(OpTransport::Apge));
+        assert_eq!(c.caps.op_modes, [OpMode::Balanced, OpMode::Quiet, OpMode::Performance, OpMode::Turbo]);
+        assert!(!c.caps.coolboost);
+        assert_eq!(c.op_mode, Some(OpMode::Performance));
+        c.set_op_mode(OpMode::Quiet).unwrap();
+        assert_eq!(c.hw.sets(), [(ApgeSetFunction, 0x2_0007)]);
+    }
+
+    #[test]
+    fn battery_limit_is_experimental_and_checks_the_firmware_answer() {
+        let mut c = ctl_on(modes_laptop(), false);
+        assert!(c.caps.battery_limit && !c.battery_limit_on);
+        assert_eq!(c.set_battery_limit(true), Err(Error::Experimental("The battery charge limit")));
+        let mut c = ctl_on(modes_laptop(), true);
+        c.set_battery_limit(true).unwrap();
+        assert!(c.battery_limit_on);
+        let call = c.hw.args_calls.borrow().last().cloned().unwrap();
+        assert_eq!(call, (SetBatteryHealthControl, battery_limit_args(true).to_vec()));
+        // A non-zero uReturn is a refusal, and the state is kept.
+        c.hw.args_replies.borrow_mut().insert(SetBatteryHealthControl, vec![vec![1], vec![0]]);
+        assert!(matches!(c.set_battery_limit(false), Err(Error::Hw(SetBatteryHealthControl, _))));
+        assert!(c.battery_limit_on);
+        // The PT515-51 doesn't have it.
+        assert_eq!(ctl().set_battery_limit(true), Err(Error::NotPresent("Battery charge limit")));
+    }
+
+    #[test]
+    fn logo_is_experimental_and_kept_in_settings() {
+        let red = Rgb::new(255, 0, 0);
+        let mut c = ctl_on(modes_laptop(), false);
+        assert!(c.caps.logo);
+        assert_eq!(c.set_logo(LogoEffect::Neon, red), Err(Error::Experimental("Logo lighting")));
+        let mut c = ctl_on(modes_laptop(), true);
+        c.set_logo(LogoEffect::Neon, red).unwrap();
+        assert_eq!(
+            c.hw.sets(),
+            [(SetGamingLedColor, logo_color_input(red, LogoEffect::Neon)), (SetGamingLedBehavior, 0x4_0001)]
+        );
+        assert_eq!((c.settings.logo_effect, c.settings.logo_color), (LogoEffect::Neon, red));
+        assert_eq!(ctl().set_logo(LogoEffect::Static, red), Err(Error::NotPresent("Logo lighting")));
+    }
+
+    #[test]
+    fn automatic_gpu_mode_is_experimental_and_status_8_is_accepted() {
+        let hw = Mock::pt515();
+        hw.replies.borrow_mut().insert((GetGamingMiscSetting, 2), 0x300);
+        let mut c = ctl_on(hw, false);
+        assert!(c.caps.gpu_mode && c.caps.gpu_auto);
+        assert_eq!(c.set_gpu_mode(GpuMode::Auto), Err(Error::Experimental("Automatic GPU mode")));
+        c.settings.experimental = true;
+        *c.hw.fail.borrow_mut() = Some((SetGamingMiscSetting, 0x08));
+        assert_eq!(c.set_gpu_mode(GpuMode::Auto), Ok(()));
+        *c.hw.fail.borrow_mut() = Some((SetGamingMiscSetting, 0x02));
+        assert!(c.set_gpu_mode(GpuMode::Hybrid).is_err());
+        // Without Auto in the firmware it isn't offered.
+        assert_eq!(ctl().set_gpu_mode(GpuMode::Auto), Err(Error::NotPresent("Automatic GPU mode")));
+    }
+
+    #[test]
+    fn fans_without_duty_sensors_get_the_plain_percentage() {
+        let hw = Mock::pt515();
+        for input in [0xC01, 0x1001, 0x1101] {
+            hw.replies.borrow_mut().insert((GetGamingSysInfo, input), 0x1);
+        }
+        let mut c = ctl_on(hw, false);
+        assert_eq!(c.caps.fan_duty, []);
+        c.set_fan_mode(FanGroup::Cpu, FanMode::Custom).unwrap();
+        c.hw.take();
+        c.set_fan_pct(FanGroup::Cpu, 40).unwrap();
+        let speeds: Vec<_> = c.hw.sets().into_iter().filter(|(m, _)| *m == SetGamingFanSpeed).collect();
+        assert_eq!(speeds, [(SetGamingFanSpeed, fan_speed_direct_input(0, 40).unwrap())]);
+    }
 
     #[test]
     fn detects_pt515_capabilities() {
@@ -1913,11 +2254,19 @@ mod tests {
 
     #[test]
     fn gpu_mode_support_detection() {
-        for (reply, supported) in [(0x100u64, true), (0x200, true), (0x000, false), (0x300, false), (0x1, false)] {
+        // 3 is Automatic on newer firmware (PredatorSense 5, OpenSense).
+        for (reply, supported, auto) in [
+            (0x100u64, true, false),
+            (0x200, true, false),
+            (0x300, true, true),
+            (0x000, false, false),
+            (0x400, false, false),
+            (0x1, false, false),
+        ] {
             let hw = Mock::pt515();
             hw.replies.borrow_mut().insert((GetGamingMiscSetting, 2), reply);
             let caps = Capabilities::detect(&hw);
-            assert_eq!(caps.gpu_mode, supported, "reply {reply:#x}");
+            assert_eq!((caps.gpu_mode, caps.gpu_auto), (supported, auto), "reply {reply:#x}");
         }
         let mut c = ctl();
         c.caps.gpu_mode = false;
