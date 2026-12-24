@@ -8,16 +8,20 @@
 //! - `fan_curve`: the software fan curves of Balanced and Eco.
 //! - `eco_limits`: Eco's Windows-side limits (power plan, nvidia-smi).
 //! - `settings`: the settings file.
+//! - `models`: the known laptops and what each does differently.
 //! - `smbios`: Acer's OEM SMBIOS structures (gaming-interface version, keyboard type, hotkeys).
 //! - `gui`: the Win32 window and tray icon; `status_report`: `--status`.
 //! - `hid`: Acer's HID lighting devices (per-key keyboards, Darfon lights, EC zones).
 //! - `system`: small Windows helpers (System32 programs, power status).
+//! - `log`: the always-on log file that goes into support reports.
 
 pub mod controller;
 pub mod eco_limits;
 pub mod fan_curve;
 pub mod gui;
 pub mod hid;
+pub mod log;
+pub mod models;
 pub mod protocol;
 pub mod settings;
 pub mod smbios;

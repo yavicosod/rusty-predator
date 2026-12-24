@@ -2,7 +2,7 @@
 
 A tiny, open-source replacement for **Acer PredatorSense** on Windows: fan control and fan
 curves, Turbo / Balanced / Eco modes, GPU overclock and GPU mode, keyboard lighting and the
-laptop's other firmware settings, in one ~460 KB program with no services, no drivers and no
+laptop's other firmware settings, in one ~650 KB program with no services, no drivers and no
 runtime. It was called Predator Lite up to version 0.1.1.
 
 [![CI](https://github.com/yavcsd/rusty-predator/actions/workflows/ci.yml/badge.svg)](https://github.com/yavcsd/rusty-predator/actions/workflows/ci.yml)
@@ -41,7 +41,7 @@ runtime. It was called Predator Lite up to version 0.1.1.
 
 | | PredatorSense 3 | Rusty Predator |
 |---|---|---|
-| Download / install size | ~250 MB (UWP app, 2 MSIs, services, drivers) | one ~460 KB `.exe` |
+| Download / install size | ~250 MB (UWP app, 2 MSIs, services, drivers) | one ~650 KB `.exe` |
 | Background processes | service + agent + admin agent + app | 1 process, in the tray |
 | Memory when idle | tens of MB | about 3 MB |
 | CPU when idle | several always-running processes | 0 % (it waits for Windows messages) |
@@ -77,9 +77,10 @@ runtime. It was called Predator Lite up to version 0.1.1.
   - The firmware's GPU-level Turbo is treated as Turbo mode, so a saved preference can never
     switch Turbo back on by itself.
 - **Tested and inspectable.**
-  - More than 250 unit tests run against a simulated firmware.
+  - More than 300 unit tests run against a simulated firmware.
   - `--status` writes a read-only hardware report.
-  - An optional debug log records what the app does.
+  - A log records what the app does, and the **Support report** button gathers it with a
+    full hardware report into one file to send.
 
 ## Features
 
@@ -137,18 +138,19 @@ runtime. It was called Predator Lite up to version 0.1.1.
 | Laptop | Status |
 |---|---|
 | **Acer Predator Triton 500 (PT515-51)**, BIOS V1.13, Windows 11 | **Tested.** Every feature was used on this laptop, and almost every firmware write was checked by reading it back. The [verification status](docs/firmware-interface.md#verification-status) lists the exceptions. |
-| Other Acer Predator / Helios / Triton / Nitro models from about 2018 to 2021 with a zone-lit keyboard | **Likely to work, not tested.** These use the same firmware interface. Features the firmware doesn't offer are detected at start and hidden. |
-| Newer models (about 2022 on, e.g. Helios Neo, Nitro V) with firmware operating modes, a charge limit or a lid logo | **Experimental, not tested.** The app detects these features and shows them. Changing them needs **Experimental features** (in System), because their encodings come from Acer's own software and an independent tool but were never tried on such a laptop. |
-| 2023+ models with per-key RGB keyboards (Chicony, Sunrex), Darfon logo / light bar / InfiniteRing lights or zoned EC lighting | **Experimental, not tested.** These are driven over USB HID. The **Lighting** section and the per-key window appear only when the devices are found, and also need Experimental features. |
+| About 120 more **Predator** (Helios, Helios Neo, Triton) and **Nitro** models, 2018 to 2026 | **Known, not tested.** Their differences are built in: functions that answer but do nothing are hidden, and models that need another command get it. The list is in [Supported laptops](docs/supported-laptops.md). |
+| Other Acer laptops with the same firmware interface | **May work, not tested.** Features the firmware doesn't offer are detected at start and hidden. |
+| Newer models (about 2022 on, e.g. Helios Neo, Nitro V) with firmware operating modes, a charge limit, a lid logo, a light bar or Dust Defender | **Experimental, not tested.** The app detects these features and shows them. Changing them needs **Experimental features** (in System), because their encodings come from Acer's own software and an independent tool but were never tried on such a laptop. |
+| 2023+ models with per-key RGB keyboards (Chicony, Sunrex), MagForce WASD keys, Darfon logo / light bar / InfiniteRing lights, zoned EC lighting, or (2025+) the embedded controller's USB interface | **Experimental, not tested.** These are driven over USB HID. The **Lighting** section and the per-key window appear only when the devices are found, and also need Experimental features. |
 
 Two things were measured on the PT515-51 and may differ on other models:
 - **Fan duty conversion:** another model's fans may run a little faster or slower than the
   percentage shown. The duty readout shows the real value.
 - **PredatorSense button scan code.**
 
-**Help add your laptop.** In a command prompt in the Rusty Predator folder, run
-`rusty-predator.exe --status report.txt` (it only reads the hardware). Accept the administrator
-prompt, then open an issue with `report.txt` and your model name.
+**Help add your laptop.** Click **Support report** at the bottom of the window (it only reads
+the hardware). Explorer opens with the file selected; open an issue with that file and your
+model name.
 
 **Known limitations**
 - The executable is not code-signed, so Windows SmartScreen may warn on the first start
@@ -187,6 +189,7 @@ rusty-predator.exe --status FILE    write a read-only hardware report
 | Guide | What it covers |
 |---|---|
 | [Installation](docs/installation.md) | Requirements, first start, start at logon, updating, uninstalling |
+| [Supported laptops](docs/supported-laptops.md) | Every known model and what is different on it |
 | [User guide](docs/user-guide.md) | Every control in the window, the modes and fan curves, tray, troubleshooting |
 | [PredatorSense button](docs/predatorsense-button.md) | Make the button open Rusty Predator, even when it is closed |
 | [Settings file](docs/settings-file.md) | Every key in `settings.ini`, including editable fan curves |

@@ -36,11 +36,19 @@ is polled.
   - *Auto*: the firmware's own curve.
   - *Max*: full speed.
   - *Custom*: the fixed duty set with the slider. The slider only acts while Custom is selected.
+    On some models the firmware adds it to its own curve instead. The slider then shows `+40%`, and
+    a note below says so: 0 % is Auto, and the fans can't be made quieter than that.
+  - **Overheating guard:** on the PT515-51 and other models whose firmware wouldn't speed up a fan
+    you set too slow, the app sets all fans to Max when the CPU reaches 92 °C or the GPU 85 °C. Your
+    speed returns once they are down to 84 °C and 77 °C.
+  - On those models, exiting the app also puts Custom fans on Auto, because nothing would guard them.
+    Your speed comes back at the next start.
+  - The firmware modes Quiet and Eco keep the fans on Auto, as in Acer's software.
 - **CoolBoost**: Acer's stronger Auto curve. It only matters while the fans are on Auto.
 
 Choosing a fan mode by hand ends Turbo, Balanced or Eco, since those set the fans themselves.
 
-All percentages are real duty cycles. The firmware's own "custom %" isn't (60 % runs the CPU fan
+On the PT515-51 all percentages are real duty cycles. The firmware's own "custom %" isn't (60 % runs the CPU fan
 at about 35 %), so Rusty Predator converts through a table measured on the PT515-51. The value in
 Monitoring shows what the fan really does.
 
@@ -55,7 +63,7 @@ Monitoring shows what the fan really does.
   - Overclocking pauses on battery (see [Battery rule](#battery-rule)).
 - **LCD overdrive**: faster pixel response on the panel, less ghosting.
 - **GPU mode**:
-  - *Hybrid (Optimus)*: the Intel GPU drives the screen and the NVIDIA GPU works on demand.
+  - *Hybrid (Optimus)*: the integrated GPU drives the screen and the NVIDIA GPU works on demand.
     Longer battery life.
   - *Discrete only*: the NVIDIA GPU drives the screen directly. Best game performance.
 
@@ -68,15 +76,21 @@ Monitoring shows what the fan really does.
 - **Effect**:
   - *Static*: one color per zone. Click a **Zone** button to pick each. The window shows the
     zones the keyboard has (up to 4; the PT515-51 has 3).
-  - *Breathing*, *Neon*, *Wave*, *Shifting*, *Zoom*: firmware animations.
-- **Direction**: for Wave and Zoom.
+  - *Breathing*, *Neon*, *Wave*, *Shifting*, *Zoom*: firmware animations. The PT515-51 has
+    *Twinkling*, *Breathing*, *Wave*, *Zoom* and *Meteor*.
+- **Direction**: for Wave and Shifting.
 - **Brightness**: 5 steps. **Speed**: 1–9, for the animated effects.
-- **Effect color**: for Breathing, Neon and Zoom.
+- **Effect color**: for the effects that take one. Neon and Wave have their own colors.
+- On every model but the PT515-51 the lighting needs **Experimental features**, because its command
+  differs from the tested laptop's. Models from about 2022 on also have *Meteor* and *Twinkling*.
 - **Win key**: unchecked locks the Windows and Menu keys, so a stray press can't throw you out of
   a game. This is the firmware's own lock. If your Win key ever stops working, check this box
   first.
 - **Backlight off when idle**: turns the keyboard backlight off after 30 s, 1 min or 2 min
   without typing, or *Never*. It comes back on at the next key press.
+- **Fn lock** (a few Nitros): F1-F12 first instead of the media keys.
+- Some USB per-key keyboards have their own Win key lock and a 30 s timeout, which these two controls
+  then use.
 
 ### System
 
@@ -86,9 +100,27 @@ Monitoring shows what the fan really does.
   there is always charge left to start the laptop. *Off* disables it.
 - **Battery charge limit** (newer models): stops charging at 80 %, which is easier on a battery
   that stays plugged in.
+  - A battery that is already above 80 % stays there on the AN515-58 and AN517-55, and is discharged
+    to 80 % on the ANV15-51 and PHN16-71.
+  - The AN515-58 and AN517-55 charge to 100 % about once every two weeks on purpose.
+  - Removing Acer Care Center or PredatorSense / NitroSense 5 switches the limit off. Turn it on
+    again afterwards.
+  - It can't be changed while a battery calibration runs. If the battery charges past the limit
+    anyway, the status line says so.
+- **Battery** (models with the charge limit): how many charge cycles the battery has had.
+- **Adaptive charging** (newer models, shown only): whether Acer's adaptive charging is on, and
+  the daily window the firmware learned. Switch it in Acer Care Center; Rusty Predator only reads
+  it, because its switch is known from Acer's code alone.
+- **Charge window** (2025+ models): the charge limit the embedded controller keeps. Charging stops
+  at the first percentage and starts again at the second. It replaces the 80 % limit: switching one
+  on switches the other off. A battery above the window isn't discharged.
 - **Experimental features (untested on this model)**: shown only on laptops that have one of the
   features below. They follow Acer's own software and an independent tool, but were never tested
   on such a laptop, so they can be seen but not changed until you tick this box.
+
+- **The last line** names your laptop and says how well it is known: tested, known from its BIOS,
+  from other tools or from Acer's software, or not known. See
+  [Supported laptops](supported-laptops.md).
 
 The window shows only what your laptop has. On a laptop without a feature, its control is not
 there at all, and a group with nothing in it disappears.
@@ -100,13 +132,33 @@ These appear only when the firmware or the hardware has them, and need Experimen
 - **Firmware mode** (Performance group): the laptop's own operating modes, such as Quiet,
   Balanced, Performance, Turbo and Eco. The mode key cycles them: Balanced, Performance, Turbo
   and Quiet on AC, and Balanced and Eco on battery.
+  - On battery only Quiet, Balanced and Eco are allowed, and on a weak adapter only Quiet and
+    Balanced. If your mode isn't allowed, the app sets Balanced and goes back to your mode later.
+  - The mode you choose is set again at start and after sleep.
+  - Where the laptop has a Turbo mode, the **Turbo** button uses it, and goes back to the mode before.
+  - On 2025+ models the modes go through the embedded controller's own USB interface. A line under
+    the mode shows its GPU overclock and power limits, and the mode key's light shows its colour.
+- **Dust Defender** (Fans group): runs the fans backwards for a while to blow dust out. The
+  firmware stops it by itself; the line next to the button says when it is running.
+- **Backlight off when idle** on 2025+ models goes through the embedded controller, and needs
+  Experimental features there.
 - **Logo** (Keyboard group): the lid logo's effect (Off, Static, Breathing, Neon) and colour.
 - **GPU mode: Automatic**: offered when the firmware has it.
-- **Lighting** group: one row per HID light Acer connects over USB (per-key keyboard, logo,
-  light bar, InfiniteRing, EC lighting zones), each with an effect and a colour. A per-key
-  keyboard also has **Per-key...**, which opens a window with a button for each key: click a key
-  to choose its colour, **Fill all...** to set them all, then **Apply**. Your per-key colours are
-  kept for next time.
+- **Lighting** group:
+  - **Light bar**: the light bar the firmware drives (Off, Static, Breathing, Neon, Wave,
+    Twinkling) and its colour. A colour choice with Neon or Wave switches to Static, since those
+    two cycle their own colours. The rear bar with the Infinity Mirror has effects of its own.
+  - One row per HID light Acer connects over USB (per-key keyboard, the MagForce WASD keys, logo,
+    light bar, InfiniteRing, EC lighting zones), each with its own effects and a colour. The
+    MagForce keys appear on the Helios 16 and 18 of 2024 and 2025 (PH16-72, PH18-72, PH16-73,
+    PH18-73), the models Acer's software shows them for.
+  - **Brightness**, **Speed** and the direction, shared by the HID lights. Changing one applies it
+    again to every light you set in the app.
+  - The app sends the lights you set again at start and after sleep.
+  - A HID keyboard with up to four colour zones gets **Zone** buttons in the Keyboard group.
+  - A per-key keyboard also has **Per-key...**, which opens a window with a button for each key:
+    click a key to choose its colour, **Fill all...** to set them all, then **Apply**. Your
+    per-key colours are kept for next time.
 
 ### Status line
 
@@ -175,7 +227,7 @@ The curves can be edited in the [settings file](settings-file.md#fan-curves).
 ### Battery rule
 
 Like PredatorSense:
-- **On battery or below 30 %:** overclocking and Turbo stop. The GPU goes to Normal and Turbo
+- **On battery, on a USB-C charger (where the laptop can tell) or below 30 %:** overclocking and Turbo stop. The GPU goes to Normal and Turbo
   turns off.
 - **On AC with at least 40 %:** overclocking comes back.
 
@@ -188,11 +240,12 @@ a GPU overclock paused at low battery comes back at the first of those after the
 
 ## Hardware buttons
 
-- **Turbo button**: the firmware handles this button itself and flips its turbo flag and GPU
-  level. Rusty Predator asks the firmware to report each press. It then adds the rest: the Turbo
-  LED and the fans at Max. If the firmware won't report presses, the app checks the flag once a
-  second instead. You can switch this off with **Watch Turbo button** in the tray menu (shown on
-  laptops whose firmware has the turbo flag).
+- **Turbo button**: Rusty Predator asks the firmware to report each press. On the PT515-51 the
+  firmware flips its turbo flag and GPU level itself, and the app adds the Turbo LED and the fans at
+  Max. Other laptops only report the press, and the app does all of it. If the firmware won't report
+  presses, the app checks the flag once a second instead. You can switch this off with **Watch Turbo
+  button** in the tray menu.
+- **Mode key** (laptops with firmware modes): the next mode. On the ANV15-51 and PHN16-71 it is Fn+F.
 - **PredatorSense button**: opens the window, or hides it if it is already in front. To make it
   start Rusty Predator when the app is closed, see [PredatorSense button](predatorsense-button.md).
 
@@ -202,7 +255,7 @@ a GPU overclock paused at low battery comes back at the first of those after the
 - **Right-click**: menu with
   - **Show**
   - **Turbo**, **Balanced**, **Eco** (with a check mark on the active one)
-  - **Watch Turbo button** (on laptops whose firmware has the turbo flag)
+  - **Watch Turbo button** (on laptops that may have one)
   - **Exit**
 
 <p align="center"><img src="images/tray-menu.png" alt="Tray menu" width="206"></p>
@@ -228,7 +281,7 @@ rusty-predator.exe                  open the window (and the tray icon)
 rusty-predator.exe --hidden         start in the tray only
 rusty-predator.exe --toggle         show or hide a running instance, or start with the window open
 rusty-predator.exe --status FILE    write a read-only hardware report to FILE
-rusty-predator.exe --detect FILE    write the exhaustive read-only feature report to FILE
+rusty-predator.exe --detect FILE    write the support report (see below) to FILE
 ```
 
 Only one instance runs at a time. Starting it again brings the running one to the front.
@@ -238,22 +291,37 @@ raw firmware values. Run it from a command prompt in the Rusty Predator folder a
 administrator prompt. The prompt returns at once; the report appears in FILE a moment later.
 Attach it when reporting a problem or a new laptop model.
 
-## Detect features
+## Support report
 
-The **Detect** button at the bottom of the window (also the tray icon's "Detect features", and
-`--detect`) writes a fuller version of the `--status` report: it also sweeps every misc setting,
-gaming LED, APGe function and the fan table, so it shows everything your laptop's firmware answers,
-decoded where known and raw where not. The file lands in
-`%APPDATA%\RustyPredator\detect-<model>.txt` and Explorer opens on it. Like `--status`, it only
-reads — nothing is written to the firmware. Attach it to help add full support for your model.
+The **Support report** button at the bottom of the window (also in the tray menu, and
+`--detect FILE`) puts everything needed to fix a problem or support your laptop into one file:
+- the Rusty Predator version and the Windows version;
+- a fuller version of the `--status` report. It also sweeps every misc setting, gaming LED, APGe
+  function, the fan table, the battery and light-bar answers, the HID devices and the embedded
+  controller's answers, so it shows everything your laptop's firmware answers, decoded where
+  known and raw where not;
+- your `settings.ini`;
+- the newest part of the [log](#log).
+
+The file lands in `%APPDATA%\RustyPredator\support-<model>.txt` and Explorer opens with it
+selected: send that file to whoever gave you Rusty Predator, or attach it to an issue. Making it
+only reads; nothing is written to the firmware. It contains no personal data: the model, BIOS
+version, Windows version, your settings and the log, where your user folder is written as
+`%USERPROFILE%`.
 
 ## Troubleshooting
 
-### Debug log
+### Log
 
-Create an empty file named `debug` (no extension) in `%APPDATA%\RustyPredator` and restart Rusty
-Predator. It then writes button events and decisions to `debug.log` in the same folder. Delete
-`debug` to stop.
+Rusty Predator always keeps a log in `%APPDATA%\RustyPredator\rusty-predator.log`. It records:
+- each start: version, model, BIOS, Windows, and what the app detected;
+- every message of the status line, which means every change you make and its result;
+- every value written to the firmware and to the HID lights, with the firmware's answer;
+- power and sleep changes, firmware button events, exit, and crashes.
+
+At start a log over 1 MB is cut to its newest half. For the PredatorSense button, more detail
+is available: create an empty file named `debug` (no extension) in the same folder and restart
+Rusty Predator. It then also logs the button's key events. Delete `debug` to stop.
 
 ### Common problems
 

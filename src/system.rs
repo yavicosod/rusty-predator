@@ -31,6 +31,10 @@ const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 /// sign-out must not lose it.
 const PENDING_GPU_MODE_KEY: PCWSTR = w!("SOFTWARE\\RustyPredator");
 const PENDING_GPU_MODE_VALUE: PCWSTR = w!("PendingGpuMode");
+/// `SYSTEM_POWER_STATUS::BatteryFlag`: charging.
+const BATTERY_FLAG_CHARGING: u8 = 8;
+/// `SYSTEM_POWER_STATUS::BatteryFlag`: unknown.
+const BATTERY_FLAG_UNKNOWN: u8 = 255;
 /// `SYSTEM_POWER_STATUS::BatteryFlag`: no system battery.
 const BATTERY_FLAG_NONE: u8 = 128;
 
@@ -117,6 +121,15 @@ pub fn power_status() -> (bool, Option<u8>) {
     let on_ac = ps.ACLineStatus != 0;
     let known = ps.BatteryLifePercent <= 100 && ps.BatteryFlag & BATTERY_FLAG_NONE == 0;
     (on_ac, known.then_some(ps.BatteryLifePercent))
+}
+
+/// Windows says the battery is charging.
+#[must_use]
+pub fn battery_charging() -> bool {
+    let mut ps = SYSTEM_POWER_STATUS::default();
+    unsafe { GetSystemPowerStatus(&raw mut ps) }.is_ok()
+        && ps.BatteryFlag != BATTERY_FLAG_UNKNOWN
+        && ps.BatteryFlag & BATTERY_FLAG_CHARGING != 0
 }
 
 /// Device ids of the display adapters Windows sees (e.g. `PCI\VEN_8086&DEV_3E9B&...`), for
@@ -210,6 +223,15 @@ pub fn firmware_ids() -> (String, String) {
     let key = w!("HARDWARE\\DESCRIPTION\\System\\BIOS");
     let get = |name| read_string(HKEY_LOCAL_MACHINE, key, name).unwrap_or_default();
     (get(w!("SystemProductName")), get(w!("BIOSVersion")))
+}
+
+/// Windows edition, version and build from the registry, e.g. "Windows 10 Home 24H2 (build
+/// 26100)" (Windows 11 still names itself 10 there; the build tells).
+#[must_use]
+pub fn windows_version() -> String {
+    let key = w!("SOFTWARE\\Microsoft\\Windows NT\\CurrentVersion");
+    let get = |name| read_string(HKEY_LOCAL_MACHINE, key, name).unwrap_or_default();
+    format!("{} {} (build {})", get(w!("ProductName")), get(w!("DisplayVersion")), get(w!("CurrentBuild")))
 }
 
 /// Open Explorer with `path` selected (to show the user a file the app just wrote). Best effort.

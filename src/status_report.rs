@@ -3,11 +3,15 @@
 
 use crate::controller::{Backend, Capabilities, Controller};
 use crate::hid;
+use crate::models::{self, Model};
 use crate::protocol::{
-    decode_fan_mode, fan_speed_id, format_sensor, kb_timeout_label, running_gpu_mode, usb_charge_label, Arg, GpuMode,
-    Method, MiscSetting, COOLBOOST_GET, FAN_SLOTS, KB_TIMEOUT_GET, KB_ZONES, PROFILE_GET, USB_CHARGE_GET,
+    battery_info_args, byte, decode_fan_mode, fan_speed_id, format_sensor, kb_timeout_get_input, kb_timeout_label,
+    running_gpu_mode, usb_charge_label, Arg, GpuMode, Method, MiscSetting, COOLBOOST_GET, FAN_SLOTS, PROFILE_GET,
+    SENSOR_LIST_GET, USB_CHARGE_GET,
 };
+use crate::protocol::{ADAPTER_GET, BATTERY_CYCLES, BATTERY_DESIGN, BATTERY_TEMPERATURE, LOGO_ID, POWER_STATE_GET};
 use crate::settings::Settings;
+use crate::smbios::AcerSmbios;
 use crate::system::{display_adapter_ids, pending_gpu_mode};
 use std::fmt::Write;
 
@@ -16,9 +20,20 @@ fn raw_hex<B: Backend>(hw: &B, m: Method, input: u64) -> crate::controller::Resu
     hw.call(m, input).map(|v| format!("{v:#x}"))
 }
 
+/// Byte-array output of a call as hex, or the error.
+fn bytes_hex<B: Backend>(hw: &B, m: Method, input: u64) -> crate::controller::Result<String> {
+    hw.get_bytes(m, input).map(|bytes| bytes.iter().map(|b| format!("{b:02X}")).collect::<Vec<_>>().join(" "))
+}
+
 /// The detected capabilities, one feature group per line.
-fn capability_lines(caps: &Capabilities) -> String {
+#[must_use]
+pub fn capability_lines(caps: &Capabilities) -> String {
     let mut out = String::new();
+    let _ = writeln!(
+        out,
+        "model table: {:?} ({:?})  quirks: {:?}",
+        caps.model.codes, caps.model.evidence, caps.model.quirks
+    );
     let _ = writeln!(
         out,
         "fan slots: {:#07b}  zones: {:#06b}  turbo LED: {}  turbo flag: {}  GPU OC: {}  LCD overdrive: {}",
@@ -33,23 +48,34 @@ fn capability_lines(caps: &Capabilities) -> String {
     );
     let _ = writeln!(
         out,
-        "firmware modes: {:?} via {:?}  GPU auto: {}  battery limit: {}  logo: {}  light bar: {}  dust defender: {}",
+        "firmware modes: {:?} via {:?}  GPU auto: {}  battery limit: {}  adaptive charging: {}  logo: {}  light bars: {:?}  dust defender: {}",
         caps.op_modes,
         caps.op_transport,
         caps.gpu_auto,
         caps.battery_limit,
+        caps.adaptive_charging,
         caps.logo,
-        caps.light_bar,
+        caps.light_bars,
         caps.dust_defender
+    );
+    let _ = writeln!(
+        out,
+        "keyboard: effects {}  layout {:?}  timeout selector {:#04x}  zones off: {}  plain brightness: {}  Fn lock: {}",
+        caps.kb_effects,
+        caps.kb_layout,
+        caps.kb_timeout_selector,
+        caps.kb_zones_off,
+        caps.kb_plain_brightness,
+        caps.fn_lock
     );
     out
 }
 
 /// Build the report. Takes the backend by value and hands it back, so tests can inspect the
-/// calls that were made.
-pub fn report<B: Backend>(hw: B) -> (String, B) {
+/// calls that were made. `model` is the laptop's entry in the model table (`models::find`).
+pub fn report<B: Backend>(hw: B, model: &'static Model) -> (String, B) {
     let t0 = std::time::Instant::now();
-    let caps = Capabilities::detect(&hw);
+    let caps = Capabilities::detect(&hw, model);
     let detect_ms = t0.elapsed().as_millis();
     let ctl = Controller::new(hw, caps, Settings::default());
     let caps = &ctl.caps;
@@ -112,21 +138,18 @@ pub fn report<B: Backend>(hw: B) -> (String, B) {
         "keyboard backlight timeout: supported {}, {}  (raw {:?})",
         caps.kb_timeout,
         kb_timeout_label(state.kb_timeout),
-        raw_hex(hw, Method::ApgeGetFunction, KB_TIMEOUT_GET)
+        raw_hex(hw, Method::ApgeGetFunction, kb_timeout_get_input(caps.kb_timeout_selector))
     );
     for idx in [MiscSetting::Turbo, MiscSetting::GpuMode, MiscSetting::GpuOc, MiscSetting::BootAnimation] {
         let raw = raw_hex(hw, Method::GetGamingMiscSetting, idx as u64);
         let _ = writeln!(out, "  misc {:?} ({}): {:?}", idx, idx as u8, raw);
     }
-    for z in 0..KB_ZONES {
-        if caps.has_zone(z) {
-            let _ = writeln!(out, "zone {}: {}", z + 1, state.zones[z].to_hex());
-        }
+    for (z, color) in state.zones.iter().enumerate().filter(|(z, _)| caps.has_zone(*z)) {
+        let _ = writeln!(out, "zone {}: {}", z + 1, color.to_hex());
     }
-    for input in [0u64, 1] {
-        let r = hw.get_bytes(Method::GetGamingKbBacklight, input);
-        let hex = r.map(|bytes| bytes.iter().map(|b| format!("{b:02X}")).collect::<Vec<_>>().join(" "));
-        let _ = writeln!(out, "kb backlight({input}): {hex:?}");
+    // 1 is the keyboard, 2 the light bar.
+    for input in [0u64, 1, 2] {
+        let _ = writeln!(out, "kb backlight({input}): {:?}", bytes_hex(hw, Method::GetGamingKbBacklight, input));
     }
     (out, ctl.hw)
 }
@@ -135,8 +158,14 @@ pub fn report<B: Backend>(hw: B) -> (String, B) {
 /// apps use, so an unknown model's real capabilities can be decoded from one file. `product` and
 /// `bios` name the machine (empty when unknown). Only Get* methods are called; nothing is written
 /// to the firmware. `hid` is the machine's HID collection list (`hid::bus::list`).
-pub fn detect<B: Backend>(hw: B, product: &str, bios: &str, hid: &[hid::Info]) -> (String, B) {
-    let (base, hw) = report(hw);
+pub fn detect<B: Backend>(
+    hw: B,
+    product: &str,
+    bios: &str,
+    hid: &[hid::Info],
+    ec: Option<&hid::ec_hid::EcHid>,
+) -> (String, B) {
+    let (base, hw) = report(hw, models::find(product, ec.is_some()));
     let mut out =
         format!("detect report\nproduct: {product}\nBIOS: {bios}\n\n{base}\n--- feature sweep (read-only) ---\n");
 
@@ -147,29 +176,50 @@ pub fn detect<B: Backend>(hw: B, product: &str, bios: &str, hid: &[hid::Info]) -
         let _ = writeln!(out, "  misc {idx:2}: {:?}", raw_hex(&hw, Method::GetGamingMiscSetting, idx));
     }
 
-    // GetGamingLED 0..=8: known id 1 Turbo LED, id 4 light bar (SetGamingLED(0x4 | state<<32)).
+    let _ = writeln!(out, "sensor list: {:?}", raw_hex(&hw, Method::GetGamingSysInfo, SENSOR_LIST_GET));
+
+    // GetGamingLED 0..=8: known id 1 Turbo LED, id 4 light bar (SetGamingLED(0x4 | state<<32)), id 8
+    // keyboard zones. The answer without its status, which is an array from interface 2.86 on.
     let _ = writeln!(out, "gaming LEDs:");
     for id in 0..=8u64 {
-        let _ = writeln!(out, "  LED {id}: {:?}", raw_hex(&hw, Method::GetGamingLed, id));
+        let _ = writeln!(out, "  LED {id}: {:?}", bytes_hex(&hw, Method::GetGamingLed, id));
     }
+    let _ = writeln!(out, "logo colour: {:?}", raw_hex(&hw, Method::GetGamingLedColor, LOGO_ID));
+    let _ = writeln!(out, "logo effect: {:?}", raw_hex(&hw, Method::GetGamingLedBehavior, LOGO_ID));
 
     // APGeAction GetFunction inputs the apps use (0x_07 = operating mode / CoolBoost family,
-    // 0x_04 USB charge, 0x05 platform, 0x_107/0x307 DustDefender, 0xD02 Wi-Fi, 0x1002 CPU mode).
+    // 0x_04 USB charge, 0x05 platform, 0x_107/0x307 DustDefender, 0xD02 Wi-Fi, 0x1002 CPU mode). The
+    // adapter (0x0A) only where the laptop has it: the PT515-51's firmware writes to memory address 0.
     let _ = writeln!(out, "APGe GetFunction:");
-    for input in [0x01u64, 0x02, 0x03, 0x04, 0x05, 0x07, 0x0A, 0x107, 0x207, 0x307, 0xD02, 0x1002] {
+    let adapter = AcerSmbios::parse(&hw.smbios().unwrap_or_default()).reports_adapter();
+    let inputs = [0x01u64, 0x02, 0x03, 0x04, 0x05, 0x07, 0x107, 0x207, 0x307, 0xD02, 0x1002];
+    for input in inputs.into_iter().chain(adapter.then_some(ADAPTER_GET)) {
         let _ = writeln!(out, "  Get({input:#06x}): {:?}", raw_hex(&hw, Method::ApgeGetFunction, input));
     }
 
-    // GetGamingFanTable (scalar output, layout not decoded): shows whether the firmware answers.
-    for input in [0u64, 1] {
-        let _ = writeln!(out, "fan table({input}): {:?}", raw_hex(&hw, Method::GetGamingFanTable, input));
-    }
+    // Byte 1: the fan table last chosen (0 never set, 1 standard, 2 faster, 3 fastest).
+    let table = hw.call(Method::GetGamingFanTable, 0).map(|v| (format!("{v:#x}"), byte(v, 1)));
+    let _ = writeln!(out, "fan table (raw, table): {table:?}");
+    let _ = writeln!(out, "power state: {:?}", raw_hex(&hw, Method::GetGamingSysInfo, POWER_STATE_GET));
 
     // BatteryControl (charge limit, calibration): battery 1, query 1, two reserved bytes. The
     // outputs are uFunctionList (bit 0 health mode, bit 1 calibration), uReturn[2], uFunctionStatus[5].
     let battery =
         hw.call_args(Method::GetBatteryHealthControlStatus, &[Arg::Int(1), Arg::Int(1), Arg::Bytes(vec![0, 0])]);
     let _ = writeln!(out, "battery health control: {battery:?}");
+    // Smart Battery values: charge cycles, design capacity, temperature (0.1 K).
+    for (name, index) in
+        [("cycles", BATTERY_CYCLES), ("design capacity", BATTERY_DESIGN), ("temperature", BATTERY_TEMPERATURE)]
+    {
+        let value = hw.call_args(Method::GetBattInfoInterface, &battery_info_args(index));
+        let _ = writeln!(out, "battery {name}: {value:?}");
+    }
+    // Adaptive charging: mask 1, three reserved values -> uReturnCode (1 = absent), uBACStatus,
+    // uBACStartTime, uBACStopTime.
+    let adaptive = hw.call_args(Method::GetBatteryFunctionData, &[Arg::Int(1), Arg::Bytes(vec![0; 3])]);
+    let _ = writeln!(out, "battery function data: {adaptive:?}");
+    // EC light-bar layout (uint8[] answer, bars in bytes 5-12).
+    let _ = writeln!(out, "light bar layout: {:02X?}", hw.get_bytes(Method::GetGamingLed, 0x10));
 
     // HID: Acer's lighting collections, then every vendor-defined collection (usage page
     // 0xFF00 and up) for bringing up devices this app doesn't know yet.
@@ -188,17 +238,86 @@ pub fn detect<B: Backend>(hw: B, product: &str, bios: &str, hid: &[hid::Info]) -
             i.vid, i.pid, i.usage_page, i.usage, i.feature_len, i.output_len
         );
     }
+    if let Some(ec) = ec {
+        ec_hid_section(&mut out, ec);
+    }
 
     (out, hw)
+}
+
+/// Newest part of the log put into a support report.
+const LOG_TAIL: usize = 256 * 1024;
+
+/// Everything needed to improve support for a tester's laptop, in one text: Windows version, the
+/// detect sweep (`detect`), the settings file and the newest part of the log. Read-only: it
+/// connects to WMI on its own and writes nothing to the firmware.
+#[must_use]
+pub fn support_report(ec: Option<&hid::ec_hid::EcHid>) -> String {
+    let (product, bios) = crate::system::firmware_ids();
+    let detected = match crate::wmi::Wmi::connect() {
+        Ok(w) => detect(w, &product, &bios, &hid::bus::list(), ec).0,
+        Err(e) => format!("error: {e}\n"),
+    };
+    let settings = crate::settings::path().and_then(|p| std::fs::read_to_string(p).ok());
+    let log = crate::log::tail(LOG_TAIL);
+    support_text(&crate::system::windows_version(), &detected, settings.as_deref(), log.as_deref())
+}
+
+fn support_text(windows: &str, detected: &str, settings: Option<&str>, log: Option<&str>) -> String {
+    format!(
+        "Rusty Predator {} support report\nWindows: {windows}\n\n{detected}\n--- settings.ini ---\n{}\n--- log (newest part) ---\n{}",
+        env!("CARGO_PKG_VERSION"),
+        settings.unwrap_or("(none)\n"),
+        log.unwrap_or("(none)\n"),
+    )
+}
+
+/// The EC HID interface's answers (2025+ models). Its requests only ask; nothing is set.
+fn ec_hid_section(out: &mut String, ec: &hid::ec_hid::EcHid) {
+    use hid::ec_hid;
+    let _ = writeln!(
+        out,
+        "
+--- EC HID 1025:174B (read-only) ---"
+    );
+    let _ = writeln!(
+        out,
+        "version: {}.{}  modes: {:?}  OC profiles: {}",
+        ec.version.major, ec.version.minor, ec.modes, ec.oc_profiles
+    );
+    for t in [ec_hid::STATUS_BATTERY_BOOST, ec_hid::STATUS_AC, ec_hid::STATUS_MODE_LIMIT, ec_hid::STATUS_PD_ADAPTER] {
+        let _ = writeln!(out, "status {t}: {:?}", ec.status(t));
+    }
+    let _ = writeln!(out, "mode: {:?}  allowed now: {:?}", ec.mode(), ec.allowed_modes());
+    for m in &ec.modes {
+        let _ = writeln!(out, "OC profile of {m:?}: {:?}", ec.oc_profile(*m));
+    }
+    let _ = writeln!(out, "charge window: {:?}", ec.charge_window());
+    let _ = writeln!(out, "keyboard backlight (brightness, timeout): {:?}", ec.backlight());
 }
 
 #[cfg(test)]
 mod tests {
     use crate::controller::mock::Mock;
+    use crate::models::GENERIC;
+
+    #[test]
+    fn support_text_has_every_part() {
+        let t = super::support_text("Windows 11", "detect report\n", Some("turbo=0\n"), None);
+        let parts = [
+            "support report\nWindows: Windows 11",
+            "detect report",
+            "--- settings.ini ---\nturbo=0",
+            "--- log (newest part) ---\n(none)",
+        ];
+        for part in parts {
+            assert!(t.contains(part), "{part:?} in\n{t}");
+        }
+    }
 
     #[test]
     fn status_is_read_only() {
-        let (text, hw) = super::report(Mock::pt515());
+        let (text, hw) = super::report(Mock::pt515(), crate::models::find("Predator PT515-51", false));
         assert!(text.contains("CPU: 77 °C"));
         assert!(text.contains("CPU fan: 2960 RPM, 38%"));
         assert!(text.contains("power-off USB charging: supported true, Until 30%"));
@@ -215,7 +334,7 @@ mod tests {
 
     /// Report of `hw`, checked to have every section and to have made Get* calls only.
     fn checked_report(hw: Mock) -> (String, Mock) {
-        let (text, hw) = super::report(hw);
+        let (text, hw) = super::report(hw, &GENERIC);
         for section in [
             "rusty-predator ",
             "capability detection: ",
@@ -264,7 +383,7 @@ mod tests {
         let (text, _) = checked_report(Mock::default());
         assert!(text.contains("fan slots: 0b00000"), "{text}");
         assert!(text.contains("  CPU: --"), "{text}");
-        assert!(text.contains("  CPU fan: 0 RPM, 0%"), "{text}");
+        assert!(text.contains("  CPU fan: 0 RPM"), "{text}");
         assert!(text.contains(", firmware value None"), "{text}");
         assert!(text.contains("zone 4: #000000"));
         assert!(!text.contains("  slot "));
@@ -298,7 +417,7 @@ mod tests {
 
     #[test]
     fn detect_adds_the_sweep_and_stays_read_only() {
-        let (text, hw) = super::detect(Mock::pt515(), "Predator PT515-51", "V1.13", &[]);
+        let (text, hw) = super::detect(Mock::pt515(), "Predator PT515-51", "V1.13", &[], None);
         for section in [
             "detect report",
             "product: Predator PT515-51",
@@ -312,7 +431,8 @@ mod tests {
             "APGe GetFunction:",
             "  Get(0x0007): ",
             "  Get(0x0d02): ",
-            "fan table(0): ",
+            "fan table (raw, table): ",
+            "battery cycles: ",
             "battery health control: ",
             "gaming interface (SMBIOS 0xAC): 2.68  keyboard area: Some(3)",
         ] {
@@ -322,10 +442,13 @@ mod tests {
         assert!(text.contains("CPU: 77 °C"));
         let calls = hw.take();
         assert!(calls.iter().all(|(m, _)| m.name().starts_with("Get")), "{calls:?}");
+        // This one makes the PT515-51's firmware write to memory address 0.
+        assert!(!calls.contains(&(Method::ApgeGetFunction, super::ADAPTER_GET)));
         let args_calls = hw.args_calls.borrow();
         assert!(args_calls.iter().all(|(m, _)| m.name().starts_with("Get")), "{args_calls:?}");
-        // Capability detection and the sweep each read the battery status once.
-        assert_eq!(args_calls.len(), 2);
+        // Capability detection and the sweep each read the battery status and function data once;
+        // the sweep also asks for three battery values.
+        assert_eq!(args_calls.len(), 7);
     }
 
     #[test]

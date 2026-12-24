@@ -18,6 +18,7 @@ is embedded only into the binary by `build.rs`.
 |---|---|
 | [`src/protocol.rs`](../src/protocol.rs) | Bit-level encoding of the firmware calls: input layouts, output decoding, the fan duty calibration. Pure functions, no I/O. See [firmware-interface.md](firmware-interface.md). |
 | [`src/controller.rs`](../src/controller.rs) | `Controller`: turns `Settings` into firmware calls. Capability detection, Turbo / Balanced / Eco, battery rule, Turbo button, fan curve ticks, rollback on failure. Contains the `mock` firmware and most unit tests. |
+| [`src/models.rs`](../src/models.rs) | The known laptops and their quirks: model codes, how well each is known, and what `Capabilities::detect` and the controller do differently for it. Tests in `src/controller/model_tests.rs`. |
 | [`src/settings.rs`](../src/settings.rs) | `Settings` (what the user chose) and the `settings.ini` format: lenient parsing, old keys, migrations. |
 | [`src/fan_curve.rs`](../src/fan_curve.rs) | `FanCurve` (validated points) and `FanTrack` (smoothing, hysteresis, gradual ramp-down). |
 | [`src/eco_limits.rs`](../src/eco_limits.rs) | Eco's Windows-side limits: the "Rusty Predator Eco" power plan and the `nvidia-smi` clock cap. |
@@ -94,6 +95,11 @@ reads.
 2. **Check what's greyed out.** Capability detection (`Capabilities::detect`) is read-only and
    per feature, so a model that lacks something simply has it greyed out. Look for features that
    are detected but behave differently.
+   If the firmware answers for something the laptop doesn't have, or needs another call, add the
+   model to `models::MODELS` with the matching `Quirk`, and to
+   [supported-laptops.md](supported-laptops.md) (a test compares the two). Prefer a check that works
+   on every model over a quirk. A quirk that hides something needs one source. One that writes
+   something new needs Acer's code and an independent tool, and stays behind Experimental.
 3. **Recalibrate the fans if needed.** The fan duty table in `protocol.rs` was measured on a
    PT515-51. Compare the duty readout in the window with the percentage you set. If they differ a
    lot, the table may need a per-model variant.

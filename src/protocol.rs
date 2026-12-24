@@ -29,8 +29,8 @@ pub enum Method {
     GetGamingKbBacklight,
     SetGamingMiscSetting,
     GetGamingMiscSetting,
-    /// `GetGamingFanTable`: read-only fan-table read, probed by the detect report. The byte
-    /// layout is not decoded; used only to show whether the firmware answers.
+    /// `GetGamingFanTable`: byte 1 is the table last chosen (0 never set, 1 standard, 2 faster, 3
+    /// fastest; `OpenSense`, `OpenPredator`). Only shown in the detect report.
     GetGamingFanTable,
     /// `GetGamingLEDBehavior` / `SetGamingLEDBehavior`: lid or keyboard logo effect (2023+ models).
     GetGamingLedBehavior,
@@ -46,6 +46,10 @@ pub enum Method {
     GetBatteryHealthControlStatus,
     /// `BatteryControl.SetBatteryHealthControl`.
     SetBatteryHealthControl,
+    /// `BatteryControl.GetBatteryFunctionData`: Acer Adaptive Charging state and learned window.
+    GetBatteryFunctionData,
+    /// `BatteryControl.GetBattInfoInterface`: one Smart Battery value, see `BATTERY_CYCLES`.
+    GetBattInfoInterface,
 }
 
 /// One input of a multi-parameter method (`Backend::call_args`). The WMI layer converts it to the
@@ -60,7 +64,7 @@ pub enum Arg {
 
 impl Method {
     /// Number of variants (size of per-method caches).
-    pub const COUNT: usize = 24;
+    pub const COUNT: usize = 26;
 
     /// WMI method name, exactly as the class declares it.
     #[must_use]
@@ -90,6 +94,8 @@ impl Method {
             Method::ApgeSetFunction => "SetFunction",
             Method::GetBatteryHealthControlStatus => "GetBatteryHealthControlStatus",
             Method::SetBatteryHealthControl => "SetBatteryHealthControl",
+            Method::GetBatteryFunctionData => "GetBatteryFunctionData",
+            Method::GetBattInfoInterface => "GetBattInfoInterface",
         }
     }
 
@@ -98,7 +104,10 @@ impl Method {
     pub const fn class(self) -> &'static str {
         match self {
             Method::ApgeGetFunction | Method::ApgeSetFunction => "APGeAction",
-            Method::GetBatteryHealthControlStatus | Method::SetBatteryHealthControl => "BatteryControl",
+            Method::GetBatteryHealthControlStatus
+            | Method::SetBatteryHealthControl
+            | Method::GetBatteryFunctionData
+            | Method::GetBattInfoInterface => "BatteryControl",
             _ => "AcerGamingFunction",
         }
     }
@@ -116,6 +125,10 @@ impl Method {
             Method::SetBatteryHealthControl => {
                 (&["uBatteryNo", "uFunctionMask", "uFunctionStatus", "uReservedIn"], &["uReturn", "uReservedOut"])
             }
+            Method::GetBatteryFunctionData => {
+                (&["uFunctionMask", "uReservedIn"], &["uReturnCode", "uBACStatus", "uBACStartTime", "uBACStopTime"])
+            }
+            Method::GetBattInfoInterface => (&["uBatteryInfoIndex", "uBatteryNo"], &["uReturn"]),
             _ => (&["gmInput"], &["gmOutput"]),
         }
     }
@@ -216,6 +229,25 @@ impl Sensor {
         ((self as u64) << 8) | 1
     }
 
+    /// Fan-behavior slot of a fan sensor.
+    #[must_use]
+    pub const fn slot(self) -> Option<u32> {
+        match self {
+            Sensor::CpuFan => Some(0),
+            Sensor::GpuFan => Some(3),
+            Sensor::Fan3 => Some(4),
+            _ => None,
+        }
+    }
+
+    /// `list` (the output of `GetGamingSysInfo(SENSOR_LIST_GET)`) has other sensors but not this
+    /// one. False when the firmware gives no list.
+    #[must_use]
+    pub fn missing_from(self, list: u64) -> bool {
+        let bits = check(list).unwrap_or(0) >> 16;
+        bits != 0 && bits & (1 << (self as u32 - 1)) == 0
+    }
+
     /// Temperature (°C) rather than fan speed (RPM).
     #[must_use]
     pub const fn is_temp(self) -> bool {
@@ -248,6 +280,31 @@ impl Sensor {
         }
     }
 }
+
+/// `GetGamingSysInfo` input for the list of supported sensors: bit n of bits 24.. = sensor id n + 1.
+pub const SENSOR_LIST_GET: u64 = 0;
+
+/// `GetGamingSysInfo` input for a sensor no laptop has (id 4). Firmware that refuses it can be
+/// trusted when it answers another one.
+pub const SENSOR_ABSENT_GET: u64 = 0x0401;
+
+/// `GetGamingSysInfo` input for the power state; byte 5 of the answer is 1 while the adapter and
+/// battery are strong enough for the higher operating modes (`PredatorSense` 5, `OpenSense`).
+pub const POWER_STATE_GET: u64 = 2;
+
+/// `GetGamingSysInfo(POWER_STATE_GET)`: the higher operating modes are allowed.
+///
+/// # Errors
+/// The firmware's status when it is not 0 (see `check`).
+pub fn decode_battery_boost(output: u64) -> Result<bool, FirmwareError> {
+    check(output).map(|v| byte(v, 4) == 1)
+}
+
+/// `GetFunction` input for the kind of adapter (byte 1: 0 none, 1 barrel, 4 USB-C). Only for laptops
+/// with `AcerSmbios::reports_adapter`: on the PT515-51 it makes the firmware write to address 0.
+pub const ADAPTER_GET: u64 = 0x0A;
+/// The answer for a USB-C charger.
+pub const ADAPTER_USB_C: u8 = 4;
 
 /// Reading is a 16-bit value (°C or RPM) right above the status byte.
 ///
@@ -293,7 +350,8 @@ pub enum FanMode {
 }
 
 impl FanMode {
-    /// Decode the low 2 bits (0 = no fan in that slot).
+    /// Decode the low 2 bits. 0 is a slot without a fan, or one never set, which runs on Auto
+    /// (AN515-58 after a cold start).
     #[must_use]
     pub const fn from_bits(b: u64) -> Option<FanMode> {
         match b & 3 {
@@ -383,7 +441,7 @@ pub fn fan_behavior_input(items: &[(FanGroup, FanMode)], present: u32) -> u64 {
     bitmap | (modes << 16)
 }
 
-/// GetGamingFanBehavior(1 << slot) -> mode of that slot, `None` when the slot has no fan.
+/// GetGamingFanBehavior(1 << slot) -> mode of that slot, `None` when it has no fan or was never set.
 ///
 /// # Errors
 /// The firmware's status when it is not 0 (see `check`).
@@ -453,9 +511,8 @@ pub fn fan_speed_input(slot: u32, duty: u8) -> Option<u64> {
     (duty <= 100).then(|| fan_speed_id(slot) | (u64::from(firmware_fan_pct(slot, duty)) << 8))
 }
 
-/// `SetGamingFanSpeed` input with `duty` sent as is, for firmware that takes a plain 0-100 %
-/// (Compal boards per their ACPI; PreySense and OpenSense send it this way). Used where the
-/// firmware reports no fan duty sensors, so the PT515-51 calibration can't apply.
+/// `SetGamingFanSpeed` input with `duty` sent as is, on every model but the PT515-51, whose
+/// calibration applies to nothing else (PreySense and OpenSense send it this way everywhere).
 #[must_use]
 pub fn fan_speed_direct_input(slot: u32, duty: u8) -> Option<u64> {
     (duty <= 100).then(|| fan_speed_id(slot) | (u64::from(duty) << 8))
@@ -485,15 +542,33 @@ pub enum MiscSetting {
     Turbo = 1,
     /// GPU mode (MUX): 1 hybrid, 2 discrete only; takes effect after a restart.
     GpuMode = 2,
-    /// GPU overclock level (0 normal, 1 faster, 2 turbo).
+    /// The PH717-71's sliding keyboard, 1 = open.
+    KeyboardOpen = 3,
+    /// GPU overclock level (0 normal, 1 faster, 2 turbo; the PH717-71 also reads 3).
     GpuOc = 5,
     /// Boot (POST) animation and sound, 1 = on (`CommonFunction.Set_Post_AnimationSound`;
-    /// `PSAdminAgent` keeps it as `post_animation_support`).
+    /// `PSAdminAgent` keeps it as `post_animation_support`). From interface 2.96 also 2 (animation on,
+    /// muted) and 3 (animation off, sound on), see `decode_boot_animation`.
     BootAnimation = 6,
+    /// GPU modes offered: bit 0 Hybrid, bit 1 Discrete, bit 2 Automatic. Absent on older firmware.
+    GpuModeCapability = 9,
     /// Operating modes offered: bit n set = mode value n (see `OpTransport::Misc`).
     OpModeCapability = 10,
     /// Current operating mode (see `OpTransport::Misc`).
     OpMode = 11,
+    /// Fn lock: 1 = F1-F12 first, 2 = media keys first (AN515-58's BIOS, OpenSense).
+    FnLock = 15,
+}
+
+/// Misc setting 6 as "the animation is shown". `sound_apart`: interface 2.96 or later, which also
+/// has the values 2 and 3.
+#[must_use]
+pub const fn decode_boot_animation(v: u8, sound_apart: bool) -> Option<bool> {
+    match v {
+        0 | 1 => Some(v == 1),
+        2 | 3 if sound_apart => Some(v == 2),
+        _ => None,
+    }
 }
 
 /// Display MUX setting, as PredatorSense's "Discrete GPU only" checkbox
@@ -552,7 +627,11 @@ pub enum OpMode {
 }
 
 impl OpMode {
-    /// Name shown in the window.
+    /// Every mode.
+    pub const ALL: [OpMode; 6] =
+        [OpMode::Quiet, OpMode::Balanced, OpMode::Performance, OpMode::Turbo, OpMode::Eco, OpMode::CoolBoost];
+
+    /// Name shown in the window, and in the settings file in lower case.
     #[must_use]
     pub const fn label(self) -> &'static str {
         match self {
@@ -577,6 +656,9 @@ pub enum OpTransport {
     /// `SetFunction(7 | mode << 16)` switches: Normal 0, CoolBoost 1, Silent 2, Performance 3,
     /// Turbo 4 (Quick Access `SystemUsage`, OpenSense).
     Apge,
+    /// The EC HID interface of 2025+ models (`hid::ec_hid`), whose values depend on the offered
+    /// modes; `mode`, `value` and `set_input` don't apply.
+    EcHid,
 }
 
 impl OpTransport {
@@ -597,12 +679,15 @@ impl OpTransport {
                 (OpMode::Performance, 3),
                 (OpMode::Turbo, 4),
             ],
+            OpTransport::EcHid => &[],
         }
     }
 
     /// The mode a firmware value means, if any.
     #[must_use]
     pub fn mode(self, value: u8) -> Option<OpMode> {
+        // Some Quanta firmware reports Balanced as 2; it is never sent.
+        let value = if self == OpTransport::Misc && value == MISC_BALANCED_ALIAS { 1 } else { value };
         self.table().iter().find(|(_, v)| *v == value).map(|(m, _)| *m)
     }
 
@@ -619,8 +704,26 @@ impl OpTransport {
         Some(match self {
             OpTransport::Misc => misc_input(MiscSetting::OpMode, v),
             OpTransport::Apge => 7 | (u64::from(v) << 16),
+            OpTransport::EcHid => return None,
         })
     }
+}
+
+/// Misc 11 value that also means Balanced (PHN16-73 class firmware). It only shows that the setting
+/// exists when misc 10 lists modes.
+pub const MISC_BALANCED_ALIAS: u8 = 2;
+
+/// The operating modes a power source allows on the WMI transports, as Acer's app offers them: on
+/// battery Eco, Quiet and Balanced; on the adapter without `boost` (a weak adapter or a low battery)
+/// Quiet and Balanced. The firmware itself takes every mode.
+#[must_use]
+pub fn op_modes_for_power(offered: &[OpMode], on_ac: bool, boost: bool) -> Vec<OpMode> {
+    let allowed = |m: &OpMode| match m {
+        OpMode::Quiet | OpMode::Balanced => true,
+        OpMode::Eco => !on_ac || boost,
+        _ => on_ac && boost,
+    };
+    offered.iter().copied().filter(allowed).collect()
 }
 
 /// Modes offered by misc 10's mask (bit n = mode value n), in `OpTransport::Misc` order.
@@ -681,10 +784,45 @@ pub fn battery_status_args() -> [Arg; 3] {
 /// `uFunctionStatus[5]`: `Some(on)` when health mode (bit 0 of the list) is supported and every
 /// `uReturn` byte is 0 (Care Center `BatteryElementCtl`, OpenSense `BatteryProtocol`).
 #[must_use]
-pub fn decode_battery_limit(outs: &[Vec<u64>]) -> Option<bool> {
+pub fn decode_battery_limit(outs: &[Vec<u64>]) -> Option<BatteryHealth> {
     let [list, ret, status] = outs else { return None };
-    let supported = list.first().is_some_and(|l| l & 1 != 0) && ret.iter().all(|&r| r == 0);
-    supported.then(|| status.first() == Some(&1))
+    let list = *list.first()?;
+    (list & 1 != 0 && ret.iter().all(|&r| r == 0)).then(|| BatteryHealth {
+        limit: status.first() == Some(&1),
+        calibrating: list & 2 != 0 && status.get(1) == Some(&1),
+    })
+}
+
+/// What `GetBatteryHealthControlStatus` reports.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct BatteryHealth {
+    /// Charging stops at 80 %.
+    pub limit: bool,
+    /// A battery calibration (started in Acer Care Center) is running.
+    pub calibrating: bool,
+}
+
+/// `GetBattInfoInterface` index of the charge-cycle count: the Smart Battery command number. Unknown
+/// indexes may answer nonsense with status 0, so only listed ones are asked.
+pub const BATTERY_CYCLES: u64 = 0x17;
+
+/// `GetBattInfoInterface` index of the battery temperature, in tenths of a kelvin.
+pub const BATTERY_TEMPERATURE: u64 = 0x08;
+
+/// `GetBattInfoInterface` index of the battery's design capacity.
+pub const BATTERY_DESIGN: u64 = 0x18;
+
+/// `GetBattInfoInterface` inputs: the value's index, battery 1.
+#[must_use]
+pub const fn battery_info_args(index: u64) -> [Arg; 2] {
+    [Arg::Int(index), Arg::Int(1)]
+}
+
+/// The value in `GetBattInfoInterface`'s `uReturn`: low word, when the high word (status) is 0.
+#[must_use]
+pub fn decode_battery_info(outs: &[Vec<u64>]) -> Option<u16> {
+    let v = *outs.first()?.first()?;
+    u16::try_from(v).ok()
 }
 
 /// `BatteryControl.SetBatteryHealthControl` inputs switching the charge limit: battery 1, mask 1
@@ -731,12 +869,14 @@ impl LogoEffect {
     }
 }
 
-/// `SetGamingLEDColor` input: logo 1, colour, brightness 0-100 (`AcerECLightbarController.dll`
-/// `0x180014a4c`, OpenSense `LogoProtocol`). Off is brightness 0.
+/// `SetGamingLEDColor` input: logo 1, colour (none for Neon, which has its own), brightness 0-100,
+/// speed 1-5 (Acer's default 3, also sent for Static) (`AcerECLightbarController.dll` `0x180014a4c`,
+/// OpenSense `LogoProtocol`). Off is brightness 0.
 #[must_use]
 pub fn logo_color_input(c: Rgb, effect: LogoEffect) -> u64 {
     let brightness: u64 = if effect == LogoEffect::Off { 0 } else { 100 };
-    1 | (u64::from(c.r) << 8) | (u64::from(c.g) << 16) | (u64::from(c.b) << 24) | (brightness << 32)
+    let c = if effect == LogoEffect::Neon { Rgb::new(0, 0, 0) } else { c };
+    1 | (u64::from(c.r) << 8) | (u64::from(c.g) << 16) | (u64::from(c.b) << 24) | (brightness << 32) | (3 << 40)
 }
 
 /// `SetGamingLEDBehavior` input: logo 1, behavior Static 1, Breathing 3, Neon 4 (Off stays Static).
@@ -756,13 +896,241 @@ pub const LOGO_ID: u64 = 1;
 /// `GetGamingLED` input of the EC light bar (its layout is in bytes 5-8 or 5-12 of the answer).
 pub const LIGHT_BAR_ID: u64 = 0x10;
 
-/// `GetFunction` input reporting Dust Defender support (byte 3 from interface 2.62, else byte 1).
+/// `GetFunction` input reporting Dust Defender support: byte 3 from interface 2.62 on. Older firmware
+/// starts it with another value, which only Acer's code has, so it isn't offered there.
 pub const DUST_DEFENDER_GET: u64 = 0x107;
 
+/// `SetFunction` input starting Dust Defender: the fans run backwards for a while to blow dust out,
+/// then the firmware stops them by itself (there is no stop command). PredatorSense 5's QA agent
+/// `AcerWMI::SetFanControl(1)` and OpenSense `DustDefenderStartInput` agree.
+pub const DUST_DEFENDER_START: u64 = 0x107;
+
+/// `SetFunction` status meaning the firmware can't start Dust Defender now (Acer logs "EC Bypass
+/// Request", OpenSense calls it busy).
+pub const DUST_DEFENDER_BUSY: u8 = 0xE5;
+
+/// `GetFunction` input reporting whether Dust Defender is running (byte 3 = 1).
+pub const DUST_DEFENDER_STATUS: u64 = 0x307;
+
+/// `GetFunction(0x307)`: Dust Defender running (byte 3 of the output is 1).
+///
+/// # Errors
+/// The firmware's status when it is not 0 (see `check`).
+pub fn decode_dust_defender_running(output: u64) -> Result<bool, FirmwareError> {
+    check(output).map(|v| byte(v, 2) == 1)
+}
+
+// ---------------------------------------------------------------- EC light bar
+
+/// One EC light bar from `GetGamingLED(0x10)`: its id bit (front 1, left 2, right 4, rear 8), which
+/// `SetGamingRgbKb` and the on/off array use, and its zone count.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct LightBar {
+    pub id: u8,
+    pub zones: u8,
+}
+
+/// The light bars in a `GetGamingLED(0x10)` `gmOutput` array (`AcerECLightbarController.dll`
+/// `0x18001f9c0` and the bar constructors; OpenSense `LightBarProtocol.DecodeLayout`). Bars are in
+/// bytes 5-8, one per bar, or from interface 2.91 (`wide`) in bytes 5-12, two per bar. Each byte holds
+/// four 2-bit fields; every field that is not `11` is a zone. A bar whose bytes are all 0 is absent
+/// (Acer's narrow check; OpenSense applies it to both layouts, which this follows: the reading of
+/// Acer's wide check, "absent when either byte is 0xFF", would hide every bar of up to 4 zones).
+#[must_use]
+pub fn decode_light_bars(out: &[u8], wide: bool) -> Vec<LightBar> {
+    let zones_in = |b: u8| (0..4u8).map(|f| u8::from((b >> (2 * f)) & 3 != 3)).sum::<u8>();
+    let per = if wide { 2 } else { 1 };
+    (0..4u8)
+        .filter_map(|i| {
+            let at = 5 + usize::from(i) * per;
+            let bytes = out.get(at..at + per)?;
+            let zones: u8 = bytes.iter().map(|&b| zones_in(b)).sum();
+            (bytes.iter().any(|&b| b != 0) && zones > 0).then_some(LightBar { id: 1 << i, zones })
+        })
+        .collect()
+}
+
+/// `SetGamingLED` input lighting the bars below interface 2.86. It is the same for every bar and
+/// can't switch zones off (byte 6 `0xF5`: zones 0-1 on, the rest unchanged).
+pub const LIGHT_BAR_ON_LEGACY: u64 = 0xFFF5_0000_0000_0010;
+
+/// `SetGamingLED` byte array switching every zone of `bar` on or off, from interface 2.86 (Acer
+/// `SetLightBarOnOff286` / `291`, OpenSense `OnOffArray`): byte 0 = 0x10, the bars' fields from byte 6
+/// (one byte each, 12 bytes; from 2.91 two bytes each, 16 bytes), field `01` on and `00` off, the
+/// other bars `0xFF` (unchanged).
+#[must_use]
+pub fn light_bar_switch(bar: LightBar, on: bool, wide: bool) -> Vec<u8> {
+    let per = if wide { 2 } else { 1 };
+    let mut v = vec![0u8; if wide { 16 } else { 12 }];
+    v[0] = 0x10;
+    v[6..6 + 4 * per].fill(0xFF);
+    let max_zones: u8 = if wide { 8 } else { 4 };
+    let fields: u16 = if on { (0..u16::from(bar.zones.min(max_zones))).fold(0, |w, z| w | 1 << (2 * z)) } else { 0 };
+    let i = 6 + per * bar.id.trailing_zeros() as usize;
+    v[i..i + per].copy_from_slice(&fields.to_le_bytes()[..per]);
+    v
+}
+
+/// `SetGamingRgbKb` input for one light-bar zone (`zone` from 1): `[0]` = 0 (a keyboard zone puts
+/// its bit there), RGB in bytes 1-3, the bar id in byte 4, the zone bit in byte 5 (Acer
+/// `SetLightBarColors` `0x180007220`, OpenSense `ZoneColorInput`).
+#[must_use]
+pub fn light_bar_color_input(bar: LightBar, zone: u8, c: Rgb) -> u64 {
+    (u64::from(c.r) << 8)
+        | (u64::from(c.g) << 16)
+        | (u64::from(c.b) << 24)
+        | (u64::from(bar.id) << 32)
+        | (1u64 << (39 + u32::from(zone)))
+}
+
+/// Light-bar effect, as PredatorSense 5 offers it for the EC bars.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum LightBarEffect {
+    Off,
+    Static,
+    Breathing,
+    Neon,
+    Wave,
+    Twinkling,
+    // The rear bar with the Infinity Mirror has these instead of Twinkling.
+    Snake,
+    Lightning,
+    Stack,
+    MotionPoint,
+    ZoomIn,
+}
+
+impl LightBarEffect {
+    /// All effects; the index is the settings-file value.
+    pub const ALL: [LightBarEffect; 11] = [
+        LightBarEffect::Off,
+        LightBarEffect::Static,
+        LightBarEffect::Breathing,
+        LightBarEffect::Neon,
+        LightBarEffect::Wave,
+        LightBarEffect::Twinkling,
+        LightBarEffect::Snake,
+        LightBarEffect::Lightning,
+        LightBarEffect::Stack,
+        LightBarEffect::MotionPoint,
+        LightBarEffect::ZoomIn,
+    ];
+
+    /// The effects of `bars`, in combo-box order. A rear bar with 5 or more zones is the Infinity
+    /// Mirror (PredatorSense 5, OpenSense).
+    #[must_use]
+    pub fn offered(bars: &[LightBar]) -> Vec<LightBarEffect> {
+        let mirror = bars.iter().any(|b| b.id == 8 && b.zones >= 5);
+        let hidden = |e: &LightBarEffect| if mirror { *e == LightBarEffect::Twinkling } else { e.wire() > 7 };
+        LightBarEffect::ALL.into_iter().filter(|e| !hidden(e)).collect()
+    }
+
+    /// Name shown in the window.
+    #[must_use]
+    pub const fn label(self) -> &'static str {
+        match self {
+            LightBarEffect::Off => "Off",
+            LightBarEffect::Static => "Static",
+            LightBarEffect::Breathing => "Breathing",
+            LightBarEffect::Neon => "Neon",
+            LightBarEffect::Wave => "Wave",
+            LightBarEffect::Twinkling => "Twinkling",
+            LightBarEffect::Snake => "Snake",
+            LightBarEffect::Lightning => "Lightning",
+            LightBarEffect::Stack => "Stack",
+            LightBarEffect::MotionPoint => "Motion point",
+            LightBarEffect::ZoomIn => "Zoom in",
+        }
+    }
+
+    /// Decode the settings-file value.
+    #[must_use]
+    pub fn from_u8(v: u8) -> Option<LightBarEffect> {
+        LightBarEffect::ALL.get(usize::from(v)).copied()
+    }
+
+    /// Effect id in byte 0 of the light-bar record (Off and Static are sent as static colours).
+    #[must_use]
+    pub const fn wire(self) -> u8 {
+        match self {
+            LightBarEffect::Off | LightBarEffect::Static => 0,
+            LightBarEffect::Breathing => 1,
+            LightBarEffect::Neon => 2,
+            LightBarEffect::Wave => 3,
+            LightBarEffect::Twinkling => 7,
+            LightBarEffect::Snake => 9,
+            LightBarEffect::Lightning => 10,
+            LightBarEffect::Stack => 11,
+            LightBarEffect::MotionPoint => 12,
+            LightBarEffect::ZoomIn => 13,
+        }
+    }
+
+    /// The effect uses the chosen colour (Neon and Wave cycle through colours by themselves).
+    #[must_use]
+    pub const fn takes_color(self) -> bool {
+        !matches!(self, LightBarEffect::Off | LightBarEffect::Neon | LightBarEffect::Wave)
+    }
+}
+
+/// Light-bar speed sent with effects (Acer's range 1-5, default 3).
+pub const LIGHT_BAR_SPEED: u8 = 3;
+
+/// `SetGamingKBBacklight` record for the light bar (Acer `SetMode` `0x180007990`): effect, speed
+/// 1-5, brightness 0-100, direction (1 left to right), RGB, then `[8]=3 [9]=2` (byte 9 selects the
+/// light bar; the keyboard uses 1). Static colours send effect 0 with only the brightness.
+#[must_use]
+pub fn light_bar_record(effect: u8, speed: u8, brightness: u8, c: Rgb) -> [u8; 16] {
+    let mut r = [0u8; 16];
+    r[..10].copy_from_slice(&[effect, speed, brightness.min(100), 0, 1, c.r, c.g, c.b, 3, 2]);
+    r
+}
+
+// ---------------------------------------------------------------- adaptive charging
+
+/// Acer Adaptive Charging: on or off, and the daily window the firmware learned (hours and
+/// minutes; an hour of 24 or more means it is still learning).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct AdaptiveCharging {
+    pub on: bool,
+    pub start: (u8, u8),
+    pub stop: (u8, u8),
+}
+
+/// `GetBatteryFunctionData` inputs: function mask 1 (adaptive charging), 3 reserved values.
+#[must_use]
+pub fn adaptive_charging_args() -> [Arg; 2] {
+    [Arg::Int(1), Arg::Bytes(vec![0; 3])]
+}
+
+/// `GetBatteryFunctionData` outputs `uReturnCode`, `uBACStatus`, `uBACStartTime`, `uBACStopTime` (Care
+/// Center `OnGetBatteryAdaptiveChargingPacket`): the code is 0, or 1 on laptops without the feature,
+/// whose other outputs are 0 too; status 1 on, 0 off, 0xFF error; each time is `[hour, minute]`, or
+/// one integer with the hour in its low byte.
+#[must_use]
+pub fn decode_adaptive_charging(outs: &[Vec<u64>]) -> Option<AdaptiveCharging> {
+    let [code, status, start, stop] = outs else { return None };
+    if code.is_empty() || code.iter().any(|&c| c != 0) {
+        return None;
+    }
+    let status = status.first()? & 0xFF;
+    let time = |v: &[u64]| match v {
+        [h, m, ..] => Some((byte(*h, 0), byte(*m, 0))),
+        [w] => Some((byte(*w, 0), byte(*w, 1))),
+        [] => None,
+    };
+    if status == 0xFF {
+        return None;
+    }
+    Some(AdaptiveCharging { on: status == 1, start: time(start)?, stop: time(stop)? })
+}
+
 /// GPU mode the machine is running in, from the display adapters Windows sees: in Hybrid the
-/// Intel GPU (PCI vendor 8086) is on; in Discrete only the firmware hides it.
+/// integrated GPU is on (Intel, PCI vendor 8086, or AMD, 1002, next to an NVIDIA one, 10DE); in
+/// Discrete only the firmware hides it.
 pub fn running_gpu_mode<S: AsRef<str>>(adapter_ids: &[S]) -> GpuMode {
-    if adapter_ids.iter().any(|id| id.as_ref().to_ascii_uppercase().starts_with("PCI\\VEN_8086")) {
+    let vendor = |id: &str| adapter_ids.iter().any(|a| a.as_ref().to_ascii_uppercase().starts_with(id));
+    if vendor("PCI\\VEN_8086") || (vendor("PCI\\VEN_1002") && vendor("PCI\\VEN_10DE")) {
         GpuMode::Hybrid
     } else {
         GpuMode::Discrete
@@ -770,10 +1138,11 @@ pub fn running_gpu_mode<S: AsRef<str>>(adapter_ids: &[S]) -> GpuMode {
 }
 
 /// GPU mode for the next start: the one chosen since Windows started (`pending`, a
-/// `GpuMode as u8`), or else the running one. The firmware's own value can't tell: on the
-/// PT515-51 it reads Discrete after every start, whichever mode is running.
-pub fn next_gpu_mode(running: GpuMode, pending: Option<u8>) -> GpuMode {
-    pending.and_then(GpuMode::from_u8).unwrap_or(running)
+/// `GpuMode as u8`), or else the firmware's `setting`, or else the running one. `setting` is only
+/// for firmware that lists its GPU modes: on the PT515-51 it reads Discrete after every start,
+/// whichever mode is running.
+pub fn next_gpu_mode(running: GpuMode, pending: Option<u8>, setting: Option<GpuMode>) -> GpuMode {
+    pending.and_then(GpuMode::from_u8).or(setting).unwrap_or(running)
 }
 
 /// `SetFunction` inputs for Launch Manager mode (EC bit `LMIB`; function 1, all devices kept,
@@ -813,12 +1182,26 @@ pub const fn win_key_set_input(on: bool) -> u64 {
     0x2 | ((on as u64) << 24)
 }
 
-/// `GetGamingProfile(PROFILE_GET)` -> Win key state (byte 3, true = keys work).
+/// `GetGamingProfile(PROFILE_GET)` -> Win key state (byte 3, true = keys work). The status is that of
+/// the overdrive byte: a panel without overdrive answers 1 with `0xFF` there and a good Win key byte
+/// (PT515-51, PT515-52).
 ///
 /// # Errors
-/// The firmware's status when it is not 0 (see `check`).
+/// The firmware's status when it is not 0 (see `check`); `Unsupported` for 0xFF.
 pub fn decode_win_key(output: u64) -> Result<bool, FirmwareError> {
-    check(output).map(|v| (v >> 16) & 0xFF == 1)
+    if byte(output, 0) == 1 && byte(output, 6) == 0xFF && byte(output, 3) <= 1 {
+        return Ok(byte(output, 3) == 1);
+    }
+    check(output).and_then(|v| switch_value(byte(v, 2)))
+}
+
+/// A profile byte that is a switch. Firmware answers `0xFF` for one the laptop doesn't have, e.g.
+/// overdrive on a panel without it.
+fn switch_value(b: u8) -> Result<bool, FirmwareError> {
+    match b {
+        0xFF => Err(FirmwareError::Unsupported),
+        _ => Ok(b == 1),
+    }
 }
 
 /// LCD overdrive: byte 6, 1 = on (`CommonFunction.set_lcd_over_drive` / `get_lcd_over_drive`).
@@ -830,28 +1213,38 @@ pub const fn lcd_overdrive_set_input(on: bool) -> u64 {
 /// `GetGamingProfile(PROFILE_GET)` -> LCD overdrive state (byte 6).
 ///
 /// # Errors
-/// The firmware's status when it is not 0 (see `check`).
+/// The firmware's status when it is not 0 (see `check`); `Unsupported` for 0xFF.
 pub fn decode_lcd_overdrive(output: u64) -> Result<bool, FirmwareError> {
-    check(output).map(|v| (v >> 40) & 0xFF == 1)
+    check(output).and_then(|v| switch_value(byte(v, 5)))
 }
 
 /// Keyboard backlight timeout (PredatorSense "Backlight" checkbox, 4-zone keyboards): `APGeAction`
-/// with 0x01 (read) or 0x02 (write) in byte 0, 0x84 in byte 1 (`BK_Hotkey_Number` on Acer's
-/// factory image; the only value the PT515-51 accepts) and 0x08 in byte 2. Get returns brightness
-/// in byte 4 and the idle seconds before the backlight goes off in byte 5 (0 = never). Set sends
-/// both back; PredatorSense uses 30 and 0.
-pub const KB_TIMEOUT_GET: u64 = 0x8_8401;
+/// with 0x01 (read) or 0x02 (write) in byte 0, a keyboard selector in byte 1 (`BK_Hotkey_Number` on
+/// Acer's factory image; see `AcerSmbios::backlight_selector`) and 0x08 in byte 2. Get returns
+/// brightness in byte 4 and the idle seconds before the backlight goes off in byte 5 (0 = never).
+/// Set sends both back; PredatorSense uses 30 and 0.
+#[must_use]
+pub const fn kb_timeout_get_input(selector: u8) -> u64 {
+    0x8_0001 | ((selector as u64) << 8)
+}
+
+/// The usual selector, and the only one the PT515-51 accepts.
+pub const KB_TIMEOUT_SELECTOR: u8 = 0x84;
 
 /// Timeouts offered (seconds); 120 is what the PT515-51 firmware held out of the box.
 pub const KB_TIMEOUTS: [u8; 4] = [0, 30, 60, 120];
 
-/// `SetFunction` input for the backlight timeout: brightness in byte 4, seconds in byte 5.
+/// `SetFunction` input for the backlight timeout: brightness in byte 4, seconds in byte 5. The
+/// brightness goes out as the nearest of the five levels, because some firmware (AN515-57) turns
+/// any other value into 50 %.
 #[must_use]
-pub const fn kb_timeout_set_input(brightness: u8, secs: u8) -> u64 {
-    0x8_8402 | ((brightness as u64) << 32) | ((secs as u64) << 40)
+pub const fn kb_timeout_set_input(selector: u8, brightness: u8, secs: u8) -> u64 {
+    let b = if brightness > KB_MAX_BRIGHTNESS { KB_MAX_BRIGHTNESS } else { brightness };
+    let level = (b + KB_BRIGHTNESS_STEP / 2) / KB_BRIGHTNESS_STEP * KB_BRIGHTNESS_STEP;
+    0x8_0002 | ((selector as u64) << 8) | ((level as u64) << 32) | ((secs as u64) << 40)
 }
 
-/// `GetFunction(KB_TIMEOUT_GET)` -> (brightness, timeout seconds).
+/// `GetFunction(kb_timeout_get_input(..))` -> (brightness, timeout seconds).
 ///
 /// # Errors
 /// The firmware's status when it is not 0 (see `check`).
@@ -1036,12 +1429,53 @@ pub enum KbEffect {
     Wave = 3,
     Shifting = 4,
     Zoom = 5,
+    /// From `PredatorSense` 5 on (`KbLayout::effects`), like Twinkling.
+    Meteor = 6,
+    Twinkling = 7,
+}
+
+/// How a laptop's firmware reads the 16 bytes of `SetGamingKBBacklight` (`kb_backlight_payload`):
+/// each generation of Acer's software fills them differently for the models it was made for.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum KbLayout {
+    /// The PT515-51 (checked on it): the 8-byte record twice, and effects of its own under the codes
+    /// 1-5 (`KbEffect::label`).
+    Predator3,
+    /// Every other laptop before interface 2.86 (`NitroSense` 3, and `PredatorSense` 3 on its other
+    /// models): the record twice with 1 in byte 9, and the pattern flag on Wave alone. Some of these
+    /// keyboards stay dark until their zones are switched on (PH315-53).
+    #[default]
+    Nitro3,
+    /// `PredatorSense` and `NitroSense` 5: the record, then `03 01`. From interface 2.86 byte 9
+    /// selects the device, 1 for the keyboard and 2 for the light bar
+    /// (`AcerECKeyboardController.dll` `0x1800064e0`, Linuwu-Sense, OpenSense).
+    Sense5,
+}
+
+impl KbLayout {
+    /// The effects the firmware has, in combo-box order (the index is the effect code). A keyboard
+    /// without Meteor and Twinkling goes dark on them (AN515-45).
+    #[must_use]
+    pub fn effects(self) -> &'static [KbEffect] {
+        match self {
+            KbLayout::Sense5 => &KbEffect::ALL,
+            KbLayout::Predator3 | KbLayout::Nitro3 => &KbEffect::ALL[..6],
+        }
+    }
 }
 
 impl KbEffect {
-    /// All effects, in combo-box order (the index is the effect code).
-    pub const ALL: [KbEffect; 6] =
-        [KbEffect::Static, KbEffect::Breathing, KbEffect::Neon, KbEffect::Wave, KbEffect::Shifting, KbEffect::Zoom];
+    /// Every effect; the index is the effect code. `KbLayout::effects` has a laptop's own.
+    pub const ALL: [KbEffect; 8] = [
+        KbEffect::Static,
+        KbEffect::Breathing,
+        KbEffect::Neon,
+        KbEffect::Wave,
+        KbEffect::Shifting,
+        KbEffect::Zoom,
+        KbEffect::Meteor,
+        KbEffect::Twinkling,
+    ];
 
     /// Decode an effect number (byte 0 of the backlight payload).
     #[must_use]
@@ -1053,13 +1487,24 @@ impl KbEffect {
             3 => Some(KbEffect::Wave),
             4 => Some(KbEffect::Shifting),
             5 => Some(KbEffect::Zoom),
+            6 => Some(KbEffect::Meteor),
+            7 => Some(KbEffect::Twinkling),
             _ => None,
         }
     }
 
-    /// Name shown in the window.
+    /// Name shown in the window. The PT515-51 has other effects under the same codes.
     #[must_use]
-    pub const fn label(self) -> &'static str {
+    pub const fn label(self, layout: KbLayout) -> &'static str {
+        if matches!(layout, KbLayout::Predator3) {
+            match self {
+                KbEffect::Breathing => return "Twinkling",
+                KbEffect::Neon => return "Breathing",
+                KbEffect::Shifting => return "Zoom",
+                KbEffect::Zoom => return "Meteor",
+                _ => {}
+            }
+        }
         match self {
             KbEffect::Static => "Static",
             KbEffect::Breathing => "Breathing",
@@ -1067,27 +1512,36 @@ impl KbEffect {
             KbEffect::Wave => "Wave",
             KbEffect::Shifting => "Shifting",
             KbEffect::Zoom => "Zoom",
+            KbEffect::Meteor => "Meteor",
+            KbEffect::Twinkling => "Twinkling",
         }
     }
 
-    /// Effects that use the single effect color. Neon needs one too: without it the keys
-    /// stay dark (`PSAdminAgent`'s 4-zone builder sends a color for Neon, Breathing and Zoom).
+    /// Effects that use the single effect color. On the PT515-51 those are the codes 1, 2 and 5
+    /// (its Twinkling, Breathing and Meteor), which stay dark without one. Elsewhere Neon and Wave
+    /// have their own colours.
     #[must_use]
-    pub const fn uses_color(self) -> bool {
-        matches!(self, KbEffect::Breathing | KbEffect::Neon | KbEffect::Zoom)
+    pub const fn uses_color(self, layout: KbLayout) -> bool {
+        match layout {
+            KbLayout::Predator3 => matches!(self, KbEffect::Breathing | KbEffect::Neon | KbEffect::Zoom),
+            KbLayout::Nitro3 | KbLayout::Sense5 => !matches!(self, KbEffect::Static | KbEffect::Neon | KbEffect::Wave),
+        }
     }
 
     /// Effects that move across the keyboard and take a `Direction`.
     #[must_use]
-    pub const fn uses_direction(self) -> bool {
-        matches!(self, KbEffect::Wave | KbEffect::Zoom)
+    pub const fn uses_direction(self, layout: KbLayout) -> bool {
+        match layout {
+            KbLayout::Predator3 => matches!(self, KbEffect::Wave),
+            KbLayout::Nitro3 | KbLayout::Sense5 => matches!(self, KbEffect::Wave | KbEffect::Shifting),
+        }
     }
 
-    /// Byte 3: Wave and Shifting carry a pattern flag (0x08; PredatorSense also offers 0x09/0x0A).
+    /// Byte 3: the pattern flag (0x08; `PredatorSense` 3 also offers 0x09/0x0A).
     #[must_use]
-    pub const fn pattern(self) -> u8 {
-        match self {
-            KbEffect::Wave | KbEffect::Shifting => 0x08,
+    pub const fn pattern(self, layout: KbLayout) -> u8 {
+        match (layout, self) {
+            (KbLayout::Predator3, KbEffect::Wave | KbEffect::Shifting) | (KbLayout::Nitro3, KbEffect::Wave) => 0x08,
             _ => 0,
         }
     }
@@ -1096,8 +1550,8 @@ impl KbEffect {
 /// Direction of a moving effect (byte 4 of the backlight payload).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Direction {
-    RightToLeft = 1,
-    LeftToRight = 2,
+    LeftToRight = 1,
+    RightToLeft = 2,
 }
 
 /// Everything `SetGamingKBBacklight` sets in one call.
@@ -1120,7 +1574,7 @@ impl Default for KbBacklight {
             effect: KbEffect::Static,
             speed: 4,
             brightness: 100,
-            direction: Direction::RightToLeft,
+            direction: Direction::LeftToRight,
             color: Rgb::ACER_CYAN,
         }
     }
@@ -1133,39 +1587,95 @@ pub const KB_MAX_BRIGHTNESS: u8 = 100;
 /// PredatorSense offers five brightness levels: 0, 25, 50, 75, 100.
 pub const KB_BRIGHTNESS_STEP: u8 = 25;
 
-/// `SetGamingKBBacklight` payload (uint8[16]), as `PSAdminAgent` builds it:
-/// bytes 0..8 = `[effect, speed, brightness, pattern, direction, r, g, b]`, and bytes 8..16
-/// repeat bytes 0..8 (`PSAdminAgent` expands a u64 with 64-bit shifts that wrap at 64).
+/// `SetGamingKBBacklight` payload (uint8[16]): bytes 0..8 =
+/// `[effect, speed, brightness, pattern, direction, r, g, b]`, and bytes 8..16 as `layout` says
+/// (`PSAdminAgent` repeats bytes 0..8: it expands a u64 with 64-bit shifts that wrap at 64).
 #[must_use]
-pub fn kb_backlight_payload(kb: &KbBacklight) -> [u8; 16] {
+pub fn kb_backlight_payload(kb: &KbBacklight, layout: KbLayout) -> [u8; 16] {
     let mut p = [0u8; 16];
     p[0] = kb.effect as u8;
     p[1] = if kb.effect == KbEffect::Static { 0 } else { kb.speed.min(KB_MAX_SPEED) };
     p[2] = kb.brightness.min(KB_MAX_BRIGHTNESS);
-    p[3] = kb.effect.pattern();
-    p[4] = if kb.effect.uses_direction() { kb.direction as u8 } else { 0 };
-    if kb.effect.uses_color() {
+    p[3] = kb.effect.pattern(layout);
+    p[4] = if kb.effect.uses_direction(layout) { kb.direction as u8 } else { 0 };
+    if kb.effect.uses_color(layout) {
         p[5] = kb.color.r;
         p[6] = kb.color.g;
         p[7] = kb.color.b;
     }
-    p.copy_within(0..8, 8);
+    match layout {
+        KbLayout::Predator3 => p.copy_within(0..8, 8),
+        // The two newer effects want the newer tail: Twinkling stays dark without it (AN515-57).
+        KbLayout::Nitro3 if matches!(kb.effect, KbEffect::Meteor | KbEffect::Twinkling) => {
+            p[8..10].copy_from_slice(&[3, 1]);
+        }
+        KbLayout::Nitro3 => {
+            p.copy_within(0..8, 8);
+            p[9] = 1;
+        }
+        KbLayout::Sense5 => p[8..10].copy_from_slice(&[3, 1]),
+    }
     p
+}
+
+/// The lighting in a `GetGamingKBBacklight` answer (`[effect, speed, brightness, _, direction, r, g,
+/// b, _]`), or `None` when a field makes no sense.
+#[must_use]
+pub fn decode_kb_backlight(r: &[u8]) -> Option<KbBacklight> {
+    let &[effect, speed, brightness, _, direction, red, green, blue, _, ..] = r else { return None };
+    (speed <= KB_MAX_SPEED && brightness <= KB_MAX_BRIGHTNESS).then_some(KbBacklight {
+        effect: KbEffect::from_u8(effect)?,
+        speed,
+        brightness,
+        direction: if direction == Direction::RightToLeft as u8 {
+            Direction::RightToLeft
+        } else {
+            Direction::LeftToRight
+        },
+        color: Rgb::new(red, green, blue),
+    })
+}
+
+/// `SetGamingLED` input lighting the keyboard zones in `zones` (bit n = zone n + 1) and turning the
+/// others off: group 8 in byte 0, the zones in byte 5 (`AcerECKeyboardController.dll`
+/// `0x180005d30`, Linuwu-Sense, OpenSense). From interface 2.86 the method takes these bytes as an
+/// array (`kb_zone_switch_bytes`).
+#[must_use]
+pub const fn kb_zone_switch_input(zones: u8) -> u64 {
+    0x08 | ((zones as u64) << 40)
+}
+
+/// `kb_zone_switch_input` as the array of `len` bytes (`AcerSmbios::led_array_len`).
+#[must_use]
+pub fn kb_zone_switch_bytes(zones: u8, len: usize) -> Vec<u8> {
+    let mut v = kb_zone_switch_input(zones).to_le_bytes().to_vec();
+    v.resize(len.max(8), 0);
+    v
 }
 
 // ---------------------------------------------------------------- events
 
+/// `GetGamingLED` input of the keyboard zones; byte 4 of the array it answers is the switch of
+/// `kb_zone_switch_input`.
+pub const KB_ZONE_SWITCH_ID: u64 = 8;
+
 /// Decoded `APGeEvent.EventDetail` (uint8[8]); only the first two bytes matter.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum HwEvent {
-    /// `[7, 4, state]`: the Turbo button, sent only in Launch Manager mode. The firmware has
-    /// already flipped Turbo (see `Controller::poll_turbo_button`). On Compal firmware with
-    /// operating modes it is the mode key instead, sent every time, and switches nothing.
+    /// `[7, 4, state]`: the Turbo button, sent only in Launch Manager mode. Some firmware has already
+    /// flipped Turbo, some leaves it to the app (see `Controller::turbo_key`). On Compal firmware
+    /// with operating modes it is the mode key instead, sent every time, and switches nothing.
     TurboKey,
     /// `[7, 5, ..]`: the mode key of Quanta firmware (2023+); the app picks the next mode.
     ModeKey,
-    /// `[1, _, ..]`: the keyboard backlight changed (e.g. by its hotkey).
-    KbBacklightChanged,
+    /// `[8, state]`: the adapter was plugged in or out (0 battery, 1 barrel, 4 USB-C), and `[9, _]`:
+    /// the higher operating modes became allowed or not (`POWER_STATE_GET`).
+    PowerChanged,
+    /// `[0x0B, ok]`: a battery calibration ended (which also switches the charge limit off).
+    BatteryChanged,
+    /// Hotkeys the firmware or Windows handles itself: `[1, _]` keyboard backlight, touchpad, panel
+    /// and others, `[2, _]`, `[4, _]` screen brightness, `[6, _]` Dust Defender, `[0x10, _]` charging.
+    Handled,
     /// Anything else: the first two bytes.
     Other(u8, u8),
 }
@@ -1191,13 +1701,41 @@ pub const SCAN_LAUNCH_APP1: u16 = 0x6B;
 /// `VK_LAUNCH_APP1`.
 pub const VK_LAUNCH_APP1: u16 = 0xB6;
 
+/// Scan code (with the E0 prefix) of Fn+F, the mode key of the ANV15-51 and PHN16-71.
+pub const SCAN_MODE_KEY: u16 = 0x67;
+
+/// HID usage page of the keys newer laptops send as input report 4, `[4, code, 0xFF]`, once per
+/// press (PHN16-73's controller; PredatorSense 5, PreySense).
+pub const HOTKEY_USAGE_PAGE: u16 = 0x88;
+
+/// A key from `HOTKEY_USAGE_PAGE`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum HidKey {
+    /// The mode key.
+    Mode,
+    /// The PredatorSense or NitroSense key.
+    Sense,
+}
+
+/// Decode one input report of `HOTKEY_USAGE_PAGE`.
+#[must_use]
+pub const fn decode_hid_key(report: &[u8]) -> Option<HidKey> {
+    match report {
+        [_, 0x85, 0xFF, ..] => Some(HidKey::Mode),
+        [_, 0x81, 0xFF, ..] => Some(HidKey::Sense),
+        _ => None,
+    }
+}
+
 /// `None` when the detail is shorter than two bytes.
 #[must_use]
 pub fn decode_event(detail: &[u8]) -> Option<HwEvent> {
     match detail {
         [7, 4, ..] => Some(HwEvent::TurboKey),
         [7, 5, ..] => Some(HwEvent::ModeKey),
-        [1, _, ..] => Some(HwEvent::KbBacklightChanged),
+        [8 | 9, _, ..] => Some(HwEvent::PowerChanged),
+        [0x0B, _, ..] => Some(HwEvent::BatteryChanged),
+        [1 | 2 | 4 | 6 | 0x10, _, ..] => Some(HwEvent::Handled),
         [a, b, ..] => Some(HwEvent::Other(*a, *b)),
         _ => None,
     }
@@ -1361,27 +1899,27 @@ mod tests {
             effect: KbEffect::Wave,
             speed: 50,
             brightness: 250,
-            direction: Direction::LeftToRight,
+            direction: Direction::RightToLeft,
             color: Rgb::new(9, 8, 7),
         };
         // Layouts match the u64 values PSAdminAgent builds for each effect.
-        let wave = kb_backlight_payload(&kb);
+        let wave = kb_backlight_payload(&kb, KbLayout::Predator3);
         assert_eq!(wave[..8], [3, 9, 100, 8, 2, 0, 0, 0]);
         assert_eq!(wave[8..], wave[..8]);
 
-        let p = kb_backlight_payload(&KbBacklight { effect: KbEffect::Breathing, ..kb });
+        let p = kb_backlight_payload(&KbBacklight { effect: KbEffect::Breathing, ..kb }, KbLayout::Predator3);
         assert_eq!(p[..8], [1, 9, 100, 0, 0, 9, 8, 7]);
-        let p = kb_backlight_payload(&KbBacklight { effect: KbEffect::Zoom, ..kb });
-        assert_eq!(p[..8], [5, 9, 100, 0, 2, 9, 8, 7]);
+        let p = kb_backlight_payload(&KbBacklight { effect: KbEffect::Zoom, ..kb }, KbLayout::Predator3);
+        assert_eq!(p[..8], [5, 9, 100, 0, 0, 9, 8, 7]);
         // Regression (PT515-51): Shifting needs pattern 0x08 and no color; Neon needs the color,
         // otherwise it is sent black and the keyboard stays dark.
-        let p = kb_backlight_payload(&KbBacklight { effect: KbEffect::Shifting, ..kb });
+        let p = kb_backlight_payload(&KbBacklight { effect: KbEffect::Shifting, ..kb }, KbLayout::Predator3);
         assert_eq!(p[..8], [4, 9, 100, 8, 0, 0, 0, 0]);
-        let p = kb_backlight_payload(&KbBacklight { effect: KbEffect::Neon, ..kb });
+        let p = kb_backlight_payload(&KbBacklight { effect: KbEffect::Neon, ..kb }, KbLayout::Predator3);
         assert_eq!(p[..8], [2, 9, 100, 0, 0, 9, 8, 7]);
 
         // Static: PSAdminAgent sends just `brightness << 16`.
-        let p = kb_backlight_payload(&KbBacklight { brightness: 75, ..KbBacklight::default() });
+        let p = kb_backlight_payload(&KbBacklight { brightness: 75, ..KbBacklight::default() }, KbLayout::Predator3);
         assert_eq!(u64::from_le_bytes(p[..8].try_into().unwrap()), 75 << 16);
         assert_eq!(p[8..], p[..8]);
     }
@@ -1393,7 +1931,7 @@ mod tests {
         assert_eq!(OpTransport::Misc.set_input(Turbo), Some(0x50B));
         assert_eq!(OpTransport::Misc.set_input(Quiet), Some(0x00B));
         assert_eq!(OpTransport::Misc.mode(6), Some(Eco));
-        assert_eq!(OpTransport::Misc.mode(2), None);
+        assert_eq!(OpTransport::Misc.mode(3), None);
         assert_eq!(OpTransport::Misc.set_input(CoolBoost), None);
         // APGe function 7: Normal 0, CoolBoost 1, Silent 2, Performance 3, Turbo 4; `7 | value << 16`.
         assert_eq!(OpTransport::Apge.set_input(Quiet), Some(0x2_0007));
@@ -1454,10 +1992,12 @@ mod tests {
 
     #[test]
     fn battery_and_logo_encodings() {
+        let health = |limit, calibrating| Some(BatteryHealth { limit, calibrating });
         // The PT515-51's real answer: list 0, uReturn [1, 0]: not supported.
         assert_eq!(decode_battery_limit(&[vec![0], vec![1, 0], vec![0; 5]]), None);
-        assert_eq!(decode_battery_limit(&[vec![3], vec![0, 0], vec![1, 0, 0, 0, 0]]), Some(true));
-        assert_eq!(decode_battery_limit(&[vec![1], vec![0, 0], vec![0; 5]]), Some(false));
+        assert_eq!(decode_battery_limit(&[vec![3], vec![0, 0], vec![1, 0, 0, 0, 0]]), health(true, false));
+        assert_eq!(decode_battery_limit(&[vec![3], vec![0, 0], vec![0, 1, 0, 0, 0]]), health(false, true));
+        assert_eq!(decode_battery_limit(&[vec![1], vec![0, 0], vec![0; 5]]), health(false, false));
         assert_eq!(decode_battery_limit(&[vec![2], vec![0, 0], vec![1, 0, 0, 0, 0]]), None, "calibration only");
         assert_eq!(decode_battery_limit(&[vec![1], vec![0, 1], vec![1; 5]]), None);
         assert_eq!(decode_battery_limit(&[vec![1], vec![0, 0]]), None);
@@ -1466,8 +2006,9 @@ mod tests {
         assert_eq!(battery_limit_args(false)[3], Arg::Bytes(vec![0; 5]));
         // Logo: `1 | R << 8 | G << 16 | B << 24 | brightness << 32`, then `1 | behavior << 16`.
         let c = Rgb::new(0x11, 0x22, 0x33);
-        assert_eq!(logo_color_input(c, LogoEffect::Static), 0x64_3322_1101);
-        assert_eq!(logo_color_input(c, LogoEffect::Off), 0x3322_1101);
+        assert_eq!(logo_color_input(c, LogoEffect::Static), 0x0364_3322_1101);
+        assert_eq!(logo_color_input(c, LogoEffect::Neon), 0x0364_0000_0001);
+        assert_eq!(logo_color_input(c, LogoEffect::Off), 0x0300_3322_1101);
         assert_eq!(logo_behavior_input(LogoEffect::Static), 0x1_0001);
         assert_eq!(logo_behavior_input(LogoEffect::Off), 0x1_0001);
         assert_eq!(logo_behavior_input(LogoEffect::Breathing), 0x3_0001);
@@ -1476,6 +2017,58 @@ mod tests {
             assert_eq!(LogoEffect::from_u8(i), Some(e));
         }
         assert_eq!(LogoEffect::from_u8(4), None);
+    }
+
+    #[test]
+    fn light_bar_layout_and_writes_follow_acer() {
+        // Narrow (< 2.91): front byte 0xF5 = two zones, left 0xFF absent, right 0xC0 = 3 zones,
+        // rear 0x00 absent.
+        let out = [0, 0, 0, 0, 0, 0xF5, 0xFF, 0xC0, 0x00, 0, 0];
+        let bars = decode_light_bars(&out, false);
+        assert_eq!(bars, [LightBar { id: 1, zones: 2 }, LightBar { id: 4, zones: 3 }]);
+        // Wide (>= 2.91): two bytes per bar; left 0xFF 0xFF has no zone, right 0x00 0xFC = 4 + 1.
+        let out = [0, 0, 0, 0, 0, 0xFC, 0xFF, 0xFF, 0xFF, 0x00, 0xFC, 0xF0, 0xFF, 0, 0, 0];
+        let bars = [LightBar { id: 1, zones: 1 }, LightBar { id: 4, zones: 5 }, LightBar { id: 8, zones: 2 }];
+        assert_eq!(decode_light_bars(&out, true), bars);
+        assert_eq!(decode_light_bars(&[0, 0, 0, 0, 0, 0, 0, 0xFF, 0xFF], true), []);
+        let out = [0, 0, 0, 0, 0, 0xFC, 0xFE, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF];
+        assert_eq!(decode_light_bars(&out, true), [LightBar { id: 1, zones: 2 }]);
+        assert_eq!(decode_light_bars(&[0; 3], false), []);
+
+        let right = LightBar { id: 4, zones: 3 };
+        assert_eq!(light_bar_switch(right, true, false), [0x10, 0, 0, 0, 0, 0, 0xFF, 0xFF, 0x15, 0xFF, 0, 0]);
+        assert_eq!(light_bar_switch(right, false, false)[8], 0);
+        let rear = LightBar { id: 8, zones: 5 };
+        assert_eq!(
+            light_bar_switch(rear, true, true),
+            [0x10, 0, 0, 0, 0, 0, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0x55, 0x01, 0, 0]
+        );
+        // R 0x11, G 0x22, B 0x33 on the right bar's zone 2: bar 4 in byte 4, zone bit 2 in byte 5.
+        assert_eq!(light_bar_color_input(right, 2, Rgb::new(0x11, 0x22, 0x33)), 0x0204_3322_1100);
+        assert_eq!(light_bar_color_input(LightBar { id: 1, zones: 2 }, 1, Rgb::new(0, 0, 0)), 0x0101_0000_0000);
+        assert_eq!(
+            light_bar_record(LightBarEffect::Breathing.wire(), 3, 100, Rgb::new(1, 2, 3)),
+            [1, 3, 100, 0, 1, 1, 2, 3, 3, 2, 0, 0, 0, 0, 0, 0]
+        );
+        for (i, e) in (0..).zip(LightBarEffect::ALL) {
+            assert_eq!(LightBarEffect::from_u8(i), Some(e));
+        }
+        assert_eq!(LightBarEffect::from_u8(11), None);
+        assert_eq!(LightBarEffect::Twinkling.wire(), 7);
+        assert!(!LightBarEffect::Neon.takes_color() && LightBarEffect::Twinkling.takes_color());
+    }
+
+    #[test]
+    fn dust_defender_and_adaptive_charging_decode() {
+        assert_eq!(decode_dust_defender_running(0x0100_0000), Ok(true));
+        assert_eq!(decode_dust_defender_running(0x0200_0000), Ok(false));
+        assert_eq!(decode_dust_defender_running(0x0100_0001), Err(FirmwareError::Unsupported));
+        let on = AdaptiveCharging { on: true, start: (23, 30), stop: (7, 0) };
+        assert_eq!(decode_adaptive_charging(&[vec![0, 0], vec![1], vec![23, 30], vec![7, 0]]), Some(on));
+        assert_eq!(decode_adaptive_charging(&[vec![0], vec![1], vec![0x1E17], vec![7]]), Some(on));
+        assert_eq!(decode_adaptive_charging(&[vec![0], vec![0xFF], vec![0, 0], vec![0, 0]]), None);
+        assert_eq!(decode_adaptive_charging(&[vec![0], vec![0], vec![], vec![0, 0]]), None);
+        assert!(!decode_adaptive_charging(&[vec![0], vec![0], vec![255, 255], vec![255, 255]]).unwrap().on);
     }
 
     #[test]
@@ -1494,7 +2087,7 @@ mod tests {
         assert_eq!(decode_event(&[7, 4]), Some(HwEvent::TurboKey));
         assert_eq!(decode_event(&[7, 5, 1]), Some(HwEvent::ModeKey));
         assert_eq!(decode_event(&[7, 6, 0]), Some(HwEvent::Other(7, 6)));
-        assert_eq!(decode_event(&[1, 0, 0]), Some(HwEvent::KbBacklightChanged));
+        assert_eq!(decode_event(&[1, 0, 0]), Some(HwEvent::Handled));
         assert_eq!(decode_event(&[7]), None);
         assert_eq!(decode_event(&[]), None);
     }
@@ -1585,8 +2178,13 @@ mod tests {
     fn kb_timeout_encoding() {
         // Captured on the PT515-51 (brightness 100, then timeouts 120 and 30).
         assert_eq!(decode_kb_timeout(0x7864_0008_0000), Ok((100, 120)));
-        assert_eq!(kb_timeout_set_input(100, 30), 0x1E64_0008_8402);
-        assert_eq!(kb_timeout_set_input(100, 0), 0x0064_0008_8402);
+        let set = |b, s| kb_timeout_set_input(KB_TIMEOUT_SELECTOR, b, s);
+        assert_eq!(kb_timeout_get_input(KB_TIMEOUT_SELECTOR), 0x8_8401);
+        assert_eq!(set(100, 30), 0x1E64_0008_8402);
+        assert_eq!(kb_timeout_set_input(0x88, 100, 30), 0x1E64_0008_8802);
+        // The nearest brightness level.
+        assert_eq!([13, 40, 87, 88, 255].map(|b| byte(set(b, 0), 4)), [25, 50, 75, 100, 100]);
+        assert_eq!(set(100, 0), 0x0064_0008_8402);
         assert_eq!(decode_kb_timeout(0xE2), Err(FirmwareError::Status(0xE2)));
         assert_eq!(KB_TIMEOUTS.map(kb_timeout_label), ["Never", "30 s", "1 min", "2 min"]);
     }
@@ -1602,7 +2200,7 @@ mod tests {
         for e in KbEffect::ALL {
             assert_eq!(KbEffect::from_u8(e as u8), Some(e));
         }
-        assert_eq!(KbEffect::from_u8(6), None);
+        assert_eq!(KbEffect::from_u8(8), None);
         for g in GpuOc::ALL {
             assert_eq!(GpuOc::from_u8(g as u8), Some(g));
         }
@@ -1637,6 +2235,8 @@ mod tests {
         Method::ApgeSetFunction,
         Method::GetBatteryHealthControlStatus,
         Method::SetBatteryHealthControl,
+        Method::GetBatteryFunctionData,
+        Method::GetBattInfoInterface,
     ];
 
     #[test]
@@ -1648,7 +2248,10 @@ mod tests {
         for m in METHODS {
             let class = match m {
                 Method::ApgeGetFunction | Method::ApgeSetFunction => "APGeAction",
-                Method::GetBatteryHealthControlStatus | Method::SetBatteryHealthControl => "BatteryControl",
+                Method::GetBatteryHealthControlStatus
+                | Method::SetBatteryHealthControl
+                | Method::GetBatteryFunctionData
+                | Method::GetBattInfoInterface => "BatteryControl",
                 _ => "AcerGamingFunction",
             };
             assert_eq!(m.class(), class, "{m:?}");
@@ -1706,7 +2309,7 @@ mod tests {
         ];
         for (i, decode) in decoders.iter().enumerate() {
             assert_eq!(decode(0), Ok(()), "decoder {i}");
-            assert_eq!(decode(!0xFF), Ok(()), "decoder {i}");
+            assert_eq!(decode(0xFEFE_FEFE_FEFE_FE00), Ok(()), "decoder {i}");
             assert_eq!(decode(0xFFFF_0001), Err(FirmwareError::Unsupported), "decoder {i}");
             assert_eq!(decode(0xFFFF_0002), Err(FirmwareError::InvalidParam), "decoder {i}");
             for s in [3u8, 0x7F, 0xE2, 0xFF] {
@@ -2006,14 +2609,19 @@ mod tests {
         for running in [GpuMode::Hybrid, GpuMode::Discrete] {
             // Nothing chosen since Windows started (the reported bug: Hybrid running, box on
             // Discrete because the firmware read 2).
-            assert_eq!(next_gpu_mode(running, None), running);
+            assert_eq!(next_gpu_mode(running, None, None), running);
+            // A firmware that lists its modes reports the setting, Automatic included.
+            for m in [GpuMode::Hybrid, GpuMode::Discrete, GpuMode::Auto] {
+                assert_eq!(next_gpu_mode(running, None, Some(m)), m);
+                assert_eq!(next_gpu_mode(running, Some(GpuMode::Hybrid as u8), Some(m)), GpuMode::Hybrid);
+            }
             // Chosen this session: shown until the restart, also when switched back.
-            assert_eq!(next_gpu_mode(running, Some(GpuMode::Hybrid as u8)), GpuMode::Hybrid);
-            assert_eq!(next_gpu_mode(running, Some(GpuMode::Discrete as u8)), GpuMode::Discrete);
-            assert_eq!(next_gpu_mode(running, Some(GpuMode::Auto as u8)), GpuMode::Auto);
+            assert_eq!(next_gpu_mode(running, Some(GpuMode::Hybrid as u8), None), GpuMode::Hybrid);
+            assert_eq!(next_gpu_mode(running, Some(GpuMode::Discrete as u8), None), GpuMode::Discrete);
+            assert_eq!(next_gpu_mode(running, Some(GpuMode::Auto as u8), None), GpuMode::Auto);
             // A value that is not a GPU mode is ignored.
             for bad in [0, 4, u8::MAX] {
-                assert_eq!(next_gpu_mode(running, Some(bad)), running);
+                assert_eq!(next_gpu_mode(running, Some(bad), None), running);
             }
         }
     }
@@ -2041,27 +2649,32 @@ mod tests {
         assert_eq!(win_key_set_input(true) & 0xFF, 1 << (3 - 2));
         assert_eq!(lcd_overdrive_set_input(true) & 0xFF, 1 << (6 - 2));
         // Each setting reads only its own byte.
-        let others = !0xFF & !(0xFF << 24) & !(0xFF << 48);
+        let others = 0xFEFE_FEFE_FEFE_FE00 & !(0xFF << 24) & !(0xFF << 48);
         assert_eq!(decode_win_key(others), Ok(false));
         assert_eq!(decode_lcd_overdrive(others), Ok(false));
         assert_eq!(decode_win_key(others | 1 << 24), Ok(true));
         assert_eq!(decode_lcd_overdrive(others | 1 << 48), Ok(true));
-        // Only 1 means on.
+        // Only 1 means on; 0xFF means the laptop doesn't have it.
         assert_eq!(decode_win_key(2 << 24), Ok(false));
-        assert_eq!(decode_win_key(0xFF << 24), Ok(false));
+        assert_eq!(decode_win_key(0xFF << 24), Err(FirmwareError::Unsupported));
         assert_eq!(decode_lcd_overdrive(2 << 48), Ok(false));
-        assert_eq!(decode_lcd_overdrive(0xFF << 48), Ok(false));
+        assert_eq!(decode_lcd_overdrive(0xFF << 48), Err(FirmwareError::Unsupported));
     }
 
     #[test]
     fn kb_timeout_round_trip_and_limits() {
+        // The brightness goes out as the nearest of 0, 25, 50, 75 and 100.
+        let level = |b: u8| [0u8, 25, 50, 75, 100].into_iter().rev().min_by_key(|l| l.abs_diff(b)).unwrap();
         for b in 0..=u8::MAX {
             for s in 0..=u8::MAX {
-                assert_eq!(decode_kb_timeout(kb_timeout_set_input(b, s) & !0xFF), Ok((b, s)));
+                assert_eq!(
+                    decode_kb_timeout(kb_timeout_set_input(KB_TIMEOUT_SELECTOR, b, s) & !0xFF),
+                    Ok((level(b), s))
+                );
             }
         }
         // Set differs from get only in byte 0 (read 1, write 2).
-        assert_eq!(kb_timeout_set_input(0, 0), KB_TIMEOUT_GET + 1);
+        assert_eq!(kb_timeout_set_input(KB_TIMEOUT_SELECTOR, 0, 0), kb_timeout_get_input(KB_TIMEOUT_SELECTOR) + 1);
         assert_eq!(decode_kb_timeout(!0xFF), Ok((0xFF, 0xFF)));
         assert_eq!(decode_kb_timeout(0xFFFF_0000_0000_0000), Ok((0, 0)));
         assert_eq!(decode_kb_timeout(0xFFFF_FF00), Ok((0, 0)));
@@ -2166,7 +2779,7 @@ mod tests {
             effect: KbEffect::Static,
             speed: 5,
             brightness: 60,
-            direction: Direction::RightToLeft,
+            direction: Direction::LeftToRight,
             color: Rgb::new(1, 2, 3),
         };
         let expected = [
@@ -2175,63 +2788,192 @@ mod tests {
             [2, 5, 60, 0, 0, 1, 2, 3],
             [3, 5, 60, 8, 1, 0, 0, 0],
             [4, 5, 60, 8, 0, 0, 0, 0],
-            [5, 5, 60, 0, 1, 1, 2, 3],
+            [5, 5, 60, 0, 0, 1, 2, 3],
         ];
         for (e, want) in KbEffect::ALL.into_iter().zip(expected) {
-            let p = kb_backlight_payload(&KbBacklight { effect: e, ..kb });
+            let p = kb_backlight_payload(&KbBacklight { effect: e, ..kb }, KbLayout::Predator3);
             assert_eq!(p[..8], want, "{e:?}");
             assert_eq!(p[8..], want, "{e:?}");
         }
     }
 
     #[test]
+    fn kb_payload_of_the_later_layouts() {
+        let kb = KbBacklight {
+            effect: KbEffect::Static,
+            speed: 5,
+            brightness: 60,
+            direction: Direction::RightToLeft,
+            color: Rgb::new(1, 2, 3),
+        };
+        let p = |effect, layout| kb_backlight_payload(&KbBacklight { effect, ..kb }, layout);
+        let tail = |b: [u8; 2]| [b[0], b[1], 0, 0, 0, 0, 0, 0];
+        for (e, want) in [
+            (KbEffect::Static, [0, 0, 60, 0, 0, 0, 0, 0]),
+            (KbEffect::Neon, [2, 5, 60, 0, 0, 0, 0, 0]),
+            (KbEffect::Wave, [3, 5, 60, 0, 2, 0, 0, 0]),
+            (KbEffect::Shifting, [4, 5, 60, 0, 2, 1, 2, 3]),
+            (KbEffect::Zoom, [5, 5, 60, 0, 0, 1, 2, 3]),
+            (KbEffect::Twinkling, [7, 5, 60, 0, 0, 1, 2, 3]),
+        ] {
+            assert_eq!(p(e, KbLayout::Sense5)[..8], want, "{e:?}");
+            assert_eq!(p(e, KbLayout::Sense5)[8..], tail([3, 1]), "{e:?}");
+        }
+        // NitroSense 3: the static record is what the AN515-58 needs (0, 1 in bytes 8 and 9).
+        assert_eq!(p(KbEffect::Static, KbLayout::Nitro3), [0, 0, 60, 0, 0, 0, 0, 0, 0, 1, 60, 0, 0, 0, 0, 0]);
+        assert_eq!(p(KbEffect::Wave, KbLayout::Nitro3), [3, 5, 60, 8, 2, 0, 0, 0, 3, 1, 60, 8, 2, 0, 0, 0]);
+        assert_eq!(p(KbEffect::Shifting, KbLayout::Nitro3)[..8], [4, 5, 60, 0, 2, 1, 2, 3]);
+        assert_eq!([KbLayout::Predator3, KbLayout::Nitro3, KbLayout::Sense5].map(|l| l.effects().len()), [6, 6, 8]);
+    }
+
+    #[test]
+    fn sensor_list() {
+        // The AN515-58's list, 0x0227: ids 1, 2, 3, 6 and 10.
+        let list = 0x0227 << 24;
+        assert!(Sensor::ALL.iter().all(|s| s.missing_from(list) == (*s == Sensor::Fan3)));
+        assert!(!Sensor::Fan3.missing_from(0) && !Sensor::Fan3.missing_from(list | 1));
+    }
+
+    #[test]
+    fn answers_of_newer_firmware() {
+        // Win key: a panel without overdrive answers status 1 with a good Win key byte.
+        assert_eq!(decode_win_key(0x00FF_0000_0100_0001), Ok(true));
+        assert_eq!(decode_win_key(0x00FF_0000_0000_0001), Ok(false));
+        assert!(decode_win_key(0x1).is_err() && decode_win_key(0x00FF_0000_FF00_0001).is_err());
+        assert!(decode_lcd_overdrive(0x00FF_0000_0100_0001).is_err());
+        // Boot animation: 2 and 3 exist from 2.96 on.
+        assert_eq!([0, 1, 2, 3].map(|v| decode_boot_animation(v, true)), [false, true, true, false].map(Some));
+        assert_eq!([1, 2, 0xFF].map(|v| decode_boot_animation(v, false)), [Some(true), None, None]);
+        // Value 2 of misc 11 is Balanced, which is still sent as 1.
+        assert_eq!(OpTransport::Misc.mode(2), Some(OpMode::Balanced));
+        assert_eq!(OpTransport::Misc.value(OpMode::Balanced), Some(1));
+        assert_eq!(OpTransport::Apge.mode(2), Some(OpMode::Quiet));
+        // Adaptive charging: code 1 with zeros is "not there", not "off".
+        let zeros = vec![0, 0];
+        assert_eq!(decode_adaptive_charging(&[vec![1, 0], vec![0], zeros.clone(), zeros.clone()]), None);
+        assert!(decode_adaptive_charging(&[zeros.clone(), vec![0], zeros.clone(), zeros]).is_some_and(|a| !a.on));
+        // Battery values: the high word is a status.
+        assert_eq!(decode_battery_info(&[vec![412]]), Some(412));
+        assert_eq!(decode_battery_info(&[vec![0x1_0000]]), None);
+        assert_eq!(decode_battery_boost(0x0000_0100_0000_0000), Ok(true));
+    }
+
+    #[test]
+    fn modes_follow_the_power_source() {
+        use OpMode::{Balanced, Eco, Performance, Quiet, Turbo};
+        let all = [Quiet, Balanced, Performance, Turbo, Eco];
+        assert_eq!(op_modes_for_power(&all, true, true), all);
+        assert_eq!(op_modes_for_power(&all, true, false), [Quiet, Balanced]);
+        assert_eq!(op_modes_for_power(&all, false, false), [Quiet, Balanced, Eco]);
+        assert_eq!(op_modes_for_power(&all, false, true), [Quiet, Balanced, Eco]);
+    }
+
+    #[test]
+    fn hotkey_reports() {
+        assert_eq!(decode_hid_key(&[4, 0x85, 0xFF]), Some(HidKey::Mode));
+        assert_eq!(decode_hid_key(&[4, 0x81, 0xFF]), Some(HidKey::Sense));
+        for other in [&[4, 0x85, 0][..], &[4, 0x86, 0xFF], &[4, 0x85], &[]] {
+            assert_eq!(decode_hid_key(other), None);
+        }
+    }
+
+    #[test]
+    fn kb_records_read_back() {
+        let kb = KbBacklight { effect: KbEffect::Wave, speed: 5, brightness: 75, ..KbBacklight::default() };
+        let mut record = kb_backlight_payload(&kb, KbLayout::Sense5).to_vec();
+        let back = decode_kb_backlight(&record).unwrap();
+        assert_eq!((back.effect, back.speed, back.brightness, back.direction), (kb.effect, 5, 75, kb.direction));
+        assert_eq!(decode_kb_backlight(&record[..8]), None);
+        record[2] = 101;
+        assert_eq!(decode_kb_backlight(&record), None);
+        // The newer effects carry the newer tail in the older layout.
+        let twinkling = KbBacklight { effect: KbEffect::Twinkling, ..kb };
+        assert_eq!(kb_backlight_payload(&twinkling, KbLayout::Nitro3)[8..], [3, 1, 0, 0, 0, 0, 0, 0]);
+    }
+
+    #[test]
+    fn the_infinity_mirror_has_effects_of_its_own() {
+        let front = LightBar { id: 1, zones: 4 };
+        let mirror = LightBar { id: 8, zones: 7 };
+        assert_eq!(LightBarEffect::offered(&[front]), LightBarEffect::ALL[..6]);
+        let effects = LightBarEffect::offered(&[front, mirror]);
+        assert_eq!(effects.len(), 10);
+        assert!(!effects.contains(&LightBarEffect::Twinkling) && effects.contains(&LightBarEffect::ZoomIn));
+        assert_eq!(effects.iter().map(|e| e.wire()).max(), Some(13));
+    }
+
+    #[test]
+    fn kb_zone_switch_encodings() {
+        assert_eq!(kb_zone_switch_input(0b1111), 0x0F00_0000_0008);
+        assert_eq!(kb_zone_switch_bytes(0b0101, 12), [8, 0, 0, 0, 0, 5, 0, 0, 0, 0, 0, 0]);
+        assert_eq!(kb_zone_switch_bytes(0b1111, 16).len(), 16);
+    }
+
+    #[test]
     fn kb_payload_limits() {
         let kb = KbBacklight { effect: KbEffect::Breathing, ..KbBacklight::default() };
         for (speed, sent) in [(0, 0), (KB_MAX_SPEED, 9), (10, 9), (u8::MAX, 9)] {
-            assert_eq!(kb_backlight_payload(&KbBacklight { speed, ..kb })[1], sent, "speed {speed}");
+            assert_eq!(
+                kb_backlight_payload(&KbBacklight { speed, ..kb }, KbLayout::Predator3)[1],
+                sent,
+                "speed {speed}"
+            );
         }
         for (brightness, sent) in [(0, 0), (KB_MAX_BRIGHTNESS, 100), (101, 100), (u8::MAX, 100)] {
-            assert_eq!(kb_backlight_payload(&KbBacklight { brightness, ..kb })[2], sent, "brightness {brightness}");
+            assert_eq!(
+                kb_backlight_payload(&KbBacklight { brightness, ..kb }, KbLayout::Predator3)[2],
+                sent,
+                "brightness {brightness}"
+            );
         }
         // Static at brightness 0 sends nothing at all, whatever else is set.
         let dark = KbBacklight {
             effect: KbEffect::Static,
             speed: u8::MAX,
             brightness: 0,
-            direction: Direction::LeftToRight,
+            direction: Direction::RightToLeft,
             color: Rgb::new(0xFF, 0xFF, 0xFF),
         };
-        assert_eq!(kb_backlight_payload(&dark), [0; 16]);
-        assert_eq!(kb_backlight_payload(&KbBacklight::default())[..8], [0, 0, 100, 0, 0, 0, 0, 0]);
+        assert_eq!(kb_backlight_payload(&dark, KbLayout::Predator3), [0; 16]);
+        assert_eq!(kb_backlight_payload(&KbBacklight::default(), KbLayout::Predator3)[..8], [0, 0, 100, 0, 0, 0, 0, 0]);
         assert_eq!(KB_MAX_BRIGHTNESS % KB_BRIGHTNESS_STEP, 0);
     }
 
     #[test]
     fn kb_effect_table() {
-        for (i, e) in KbEffect::ALL.iter().enumerate() {
-            assert_eq!(*e as usize, i);
+        for (i, e) in (0u8..).zip(KbEffect::ALL) {
+            assert_eq!(e as u8, i);
+            assert_eq!(KbEffect::from_u8(i), Some(e));
         }
         assert_eq!(KbEffect::from_u8(u8::MAX), None);
-        assert_eq!(KbEffect::ALL.map(KbEffect::label), ["Static", "Breathing", "Neon", "Wave", "Shifting", "Zoom"]);
-        assert_eq!(KbEffect::ALL.map(KbEffect::uses_color), [false, true, true, false, false, true]);
-        assert_eq!(KbEffect::ALL.map(KbEffect::uses_direction), [false, false, false, true, false, true]);
-        assert_eq!(KbEffect::ALL.map(KbEffect::pattern), [0, 0, 0, 8, 8, 0]);
-        assert_eq!((Direction::RightToLeft as u8, Direction::LeftToRight as u8), (1, 2));
+        let names = |l: KbLayout| l.effects().iter().map(|e| e.label(l)).collect::<Vec<_>>();
+        let later = ["Static", "Breathing", "Neon", "Wave", "Shifting", "Zoom", "Meteor", "Twinkling"];
+        assert_eq!((names(KbLayout::Sense5), names(KbLayout::Nitro3)), (later.to_vec(), later[..6].to_vec()));
+        assert_eq!(names(KbLayout::Predator3), ["Static", "Twinkling", "Breathing", "Wave", "Zoom", "Meteor"]);
+        let ps3 = KbLayout::Predator3;
+        let six = |f: &dyn Fn(KbEffect) -> bool| ps3.effects().iter().map(|e| f(*e)).collect::<Vec<_>>();
+        assert_eq!(six(&|e| e.uses_color(ps3)), [false, true, true, false, false, true]);
+        assert_eq!(six(&|e| e.uses_direction(ps3)), [false, false, false, true, false, false]);
+        assert_eq!(six(&|e| e.pattern(ps3) == 8), [false, false, false, true, true, false]);
+        assert_eq!((Direction::LeftToRight as u8, Direction::RightToLeft as u8), (1, 2));
     }
 
     #[test]
     fn event_edge_cases() {
         assert_eq!(decode_event(&[1]), None);
         assert_eq!(decode_event(&[4]), None);
-        assert_eq!(decode_event(&[1, 0xFF]), Some(HwEvent::KbBacklightChanged));
-        assert_eq!(decode_event(&[1, 4]), Some(HwEvent::KbBacklightChanged));
-        assert_eq!(decode_event(&[4, 7]), Some(HwEvent::Other(4, 7)));
+        for first in [1, 2, 4, 6, 0x10] {
+            assert_eq!(decode_event(&[first, 7]), Some(HwEvent::Handled), "{first}");
+        }
+        assert_eq!(decode_event(&[8, 4]), Some(HwEvent::PowerChanged));
+        assert_eq!(decode_event(&[9, 0]), Some(HwEvent::PowerChanged));
+        assert_eq!(decode_event(&[0x0B, 1]), Some(HwEvent::BatteryChanged));
         assert_eq!(decode_event(&[7, 0]), Some(HwEvent::Other(7, 0)));
         assert_eq!(decode_event(&[0, 0]), Some(HwEvent::Other(0, 0)));
         assert_eq!(decode_event(&[0xFF, 0xFF]), Some(HwEvent::Other(0xFF, 0xFF)));
         // Only the first two bytes matter, however long the detail is.
         assert_eq!(decode_event(&[7, 4, 1, 0xFF, 0, 0, 0, 0, 9, 9, 9]), Some(HwEvent::TurboKey));
-        assert_eq!(decode_event(&[2, 3, 7, 4]), Some(HwEvent::Other(2, 3)));
+        assert_eq!(decode_event(&[3, 3, 7, 4]), Some(HwEvent::Other(3, 3)));
     }
 
     #[test]

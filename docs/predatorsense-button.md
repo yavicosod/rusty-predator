@@ -93,5 +93,6 @@ give the button its original scan code back.
 - **"This PC" opens instead.** The per-user Launch App 1 setting is missing. Run the install
   script again, from the account you use.
 - **The window opens and closes at once.** This shouldn't happen: a running instance ignores the
-  duplicate signal it gets from one press. If it does, turn on the
-  [debug log](user-guide.md#debug-log), press the button, and include the log in an issue.
+  duplicate signal it gets from one press. If it does, turn on the button details of the
+  [log](user-guide.md#log), press the button, and attach a
+  [support report](user-guide.md#support-report) to an issue.

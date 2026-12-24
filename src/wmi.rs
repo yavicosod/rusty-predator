@@ -9,7 +9,7 @@
 //! re-established once when the WMI service went away.
 
 use crate::controller::{Backend, Error, Result};
-use crate::protocol::{Arg, Method};
+use crate::protocol::{check, Arg, Method};
 use std::cell::RefCell;
 use std::mem::ManuallyDrop;
 use std::rc::Rc;
@@ -75,9 +75,14 @@ impl Var {
 
     /// A uint8[] argument (SAFEARRAY of `VT_UI1`).
     fn bytes(data: &[u8]) -> Result<Var> {
+        Var::array(VT_UI1, data)
+    }
+
+    /// A one-dimensional SAFEARRAY of `vt` elements; `T` must have `vt`'s size.
+    fn array<T: Copy>(vt: VARENUM, data: &[T]) -> Result<Var> {
         unsafe {
-            let len = u32::try_from(data.len()).map_err(|_| Error::Range("byte array length"))?;
-            let sa = SafeArrayCreateVector(VT_UI1, 0, len);
+            let len = u32::try_from(data.len()).map_err(|_| Error::Range("array length"))?;
+            let sa = SafeArrayCreateVector(vt, 0, len);
             if sa.is_null() {
                 return Err(Error::Wmi("SafeArrayCreateVector failed".into()));
             }
@@ -86,9 +91,9 @@ impl Var {
                 let _ = SafeArrayDestroy(sa);
                 return Err(e.into());
             }
-            std::ptr::copy_nonoverlapping(data.as_ptr(), p.cast::<u8>(), data.len());
+            std::ptr::copy_nonoverlapping(data.as_ptr(), p.cast::<T>(), data.len());
             let _ = SafeArrayUnaccessData(sa);
-            Ok(Var::with(VARENUM(VT_ARRAY.0 | VT_UI1.0), |u| u.parray = sa))
+            Ok(Var::with(VARENUM(VT_ARRAY.0 | vt.0), |u| u.parray = sa))
         }
     }
 
@@ -232,6 +237,10 @@ fn arg_var(cim: i32, arg: &Arg) -> Result<Var> {
             _ => Err(Error::Wmi(format!("unsupported parameter type {cim}"))),
         },
         (true, Arg::Bytes(b)) if base == CIM_UINT8 || base == CIM_SINT8 => Var::bytes(b),
+        // Reserved uint16[] / uint32[] inputs (BatteryControl): WMI passes those elements as VT_I4.
+        (true, Arg::Bytes(b)) if matches!(base, CIM_UINT16 | CIM_SINT16 | CIM_UINT32 | CIM_SINT32) => {
+            Var::array(VT_I4, &b.iter().map(|&v| i32::from(v)).collect::<Vec<_>>())
+        }
         _ => Err(Error::Wmi(format!("argument does not match parameter type {cim:#x}"))),
     }
 }
@@ -396,8 +405,9 @@ impl Conn {
         f(&target)
     }
 
-    /// A fresh, empty input-parameter object for `m`.
-    fn in_params(&self, m: Method) -> Result<IWbemClassObject> {
+    /// A fresh, empty input-parameter object for `m`; `None` when this firmware declares the method
+    /// without inputs (`GetGamingKBBacklight` on the PH315-53).
+    fn in_params(&self, m: Method) -> Result<Option<IWbemClassObject>> {
         let mut cache = self.in_sigs.borrow_mut();
         let slot = &mut cache[m.index()];
         if slot.is_none() {
@@ -406,9 +416,9 @@ impl Conn {
             self.with_target(m, |t| {
                 unsafe { t.class.GetMethod(&name, 0, &raw mut sig, std::ptr::null_mut()) }.map_err(Error::from)
             })?;
-            *slot = Some(sig.ok_or_else(|| Error::Wmi(format!("{} has no input signature", m.name())))?);
+            *slot = sig;
         }
-        unsafe { slot.as_ref().unwrap().SpawnInstance(0) }.map_err(Error::from)
+        slot.as_ref().map(|sig| unsafe { sig.SpawnInstance(0) }.map_err(Error::from)).transpose()
     }
 
     /// Put `arg` into input parameter `name`, converted to the parameter's declared CIM type.
@@ -429,14 +439,16 @@ impl Conn {
             return Err(Error::Range("argument count"));
         }
         let params = self.in_params(m)?;
-        for (name, arg) in in_names.iter().zip(args) {
-            Self::put_arg(&params, name, arg)?;
+        if let Some(params) = &params {
+            for (name, arg) in in_names.iter().zip(args) {
+                Self::put_arg(params, name, arg)?;
+            }
         }
         let mut out = None;
         let method = BSTR::from(m.name());
         self.with_target(m, |t| {
             let flags = WBEM_GENERIC_FLAG_TYPE(0);
-            unsafe { self.svc.ExecMethod(&t.path, &method, flags, None, &params, Some(&raw mut out), None) }
+            unsafe { self.svc.ExecMethod(&t.path, &method, flags, None, params.as_ref(), Some(&raw mut out), None) }
                 .map_err(Error::from)
         })?;
         out.ok_or_else(|| Error::Wmi(format!("{} returned nothing", m.name())))
@@ -446,6 +458,23 @@ impl Conn {
     fn exec(&self, m: Method, input: &Arg) -> Result<Var> {
         let out = self.exec_obj(m, std::slice::from_ref(input))?;
         get_prop(&out, m.params().1)
+    }
+
+    /// Call a method that answers with a byte array. Later firmware puts its status into `gmReturn`
+    /// and the array into `gmOutput`; a refused call still fills the array. Where the output is an
+    /// integer, its status byte is checked and dropped, so the bytes sit at the same positions.
+    fn exec_bytes(&self, m: Method, input: &Arg) -> Result<Vec<u8>> {
+        let obj = self.exec_obj(m, std::slice::from_ref(input))?;
+        if let Some(status) = get_prop(&obj, "gmReturn").ok().and_then(|v| v.as_u64()) {
+            check(status).map_err(|e| Error::Hw(m, e))?;
+        }
+        let out = get_prop(&obj, m.params().1)?;
+        if let Some(bytes) = out.as_bytes() {
+            return Ok(bytes);
+        }
+        let word = out.as_u64().ok_or_else(|| unexpected_output(m, &out))?;
+        check(word).map_err(|e| Error::Hw(m, e))?;
+        Ok(word.to_le_bytes()[1..].to_vec())
     }
 
     /// Call `m` with several inputs; returns every output parameter as integers.
@@ -489,26 +518,46 @@ fn unexpected_output(m: Method, out: &Var) -> Error {
 
 impl Backend for Wmi {
     fn call(&self, m: Method, input: u64) -> Result<u64> {
-        let out = self.with_conn(|c| c.exec(m, &Arg::Int(input)))?;
-        out.as_u64().ok_or_else(|| unexpected_output(m, &out))
+        let r = self
+            .with_conn(|c| c.exec(m, &Arg::Int(input)))
+            .and_then(|out| out.as_u64().ok_or_else(|| unexpected_output(m, &out)));
+        log_write(m, &format!("{input:#x}"), &r);
+        r
     }
 
     fn call_bytes(&self, m: Method, input: &[u8]) -> Result<u64> {
-        let out = self.with_conn(|c| c.exec(m, &Arg::Bytes(input.to_vec())))?;
-        out.as_u64().ok_or_else(|| unexpected_output(m, &out))
+        let r = self
+            .with_conn(|c| c.exec(m, &Arg::Bytes(input.to_vec())))
+            .and_then(|out| out.as_u64().ok_or_else(|| unexpected_output(m, &out)));
+        log_write(m, &format!("{input:02X?}"), &r);
+        r
     }
 
     fn get_bytes(&self, m: Method, input: u64) -> Result<Vec<u8>> {
-        let out = self.with_conn(|c| c.exec(m, &Arg::Int(input)))?;
-        out.as_bytes().ok_or_else(|| unexpected_output(m, &out))
+        self.with_conn(|c| c.exec_bytes(m, &Arg::Int(input)))
     }
 
     fn call_args(&self, m: Method, args: &[Arg]) -> Result<Vec<Vec<u64>>> {
-        self.with_conn(|c| c.exec_args(m, args))
+        let r = self.with_conn(|c| c.exec_args(m, args));
+        if m.name().starts_with("Set") {
+            crate::log::line(&format!("WMI {}.{}({args:?}) -> {r:?}", m.class(), m.name()));
+        }
+        r
     }
 
     fn smbios(&self) -> Result<Vec<u8>> {
         self.with_conn(Conn::smbios)
+    }
+}
+
+/// Log a firmware write (a Set* method) and its raw answer; reads are not logged.
+fn log_write(m: Method, input: &str, r: &Result<u64>) {
+    if m.name().starts_with("Set") {
+        let out = match r {
+            Ok(v) => format!("{v:#x}"),
+            Err(e) => format!("error {e}"),
+        };
+        crate::log::line(&format!("WMI {}.{}({input}) -> {out}", m.class(), m.name()));
     }
 }
 
@@ -704,6 +753,14 @@ mod tests {
     }
 
     #[test]
+    fn reserved_uint32_arrays_go_as_i4_elements() {
+        let v = arg_var(CIM_FLAG_ARRAY | CIM_UINT32, &Arg::Bytes(vec![0, 7, 0])).unwrap();
+        assert_eq!(v.vt(), VARENUM(VT_ARRAY.0 | VT_I4.0));
+        assert_eq!(v.as_u64s(), Some(vec![0, 7, 0]));
+        assert!(arg_var(CIM_FLAG_ARRAY | CIM_UINT64, &Arg::Bytes(vec![0])).is_err());
+    }
+
+    #[test]
     fn large_byte_array_round_trips() {
         let data: Vec<u8> = (0..70_000u32).map(|i| (i % 251) as u8).collect();
         let v = Var::bytes(&data).unwrap();
@@ -771,7 +828,7 @@ mod tests {
         // Mismatches are refused, never guessed.
         assert!(arg_var(CIM_UINT8 | CIM_FLAG_ARRAY, &Arg::Int(1)).is_err());
         assert!(arg_var(CIM_UINT32, &Arg::Bytes(vec![1])).is_err());
-        assert!(arg_var(CIM_UINT32 | CIM_FLAG_ARRAY, &Arg::Bytes(vec![1])).is_err());
+        assert!(arg_var(CIM_UINT64 | CIM_FLAG_ARRAY, &Arg::Bytes(vec![1])).is_err());
         assert!(arg_var(8 /* CIM_STRING */, &Arg::Int(1)).is_err());
     }
 

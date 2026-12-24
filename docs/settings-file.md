@@ -89,9 +89,18 @@ so the values here are only a record of the last state.
 | `overdrive` | 0, 1 | 1 | LCD overdrive. |
 | `boot_animation` | 0, 1 | 1 | Boot animation and sound. |
 | `usb_charge` | 0, 10, 20, 30 | 0 | USB charging when off: 0 = off, otherwise the battery level at which it stops. |
+| `op_mode` | `quiet`, `balanced`, `performance`, `turbo`, `eco`, `coolboost` | none | The firmware mode you chose, set again at start and after sleep. Without the line, none is set. |
+| `fn_lock` | 0, 1 | none | Fn lock, once chosen: 1 = F1-F12 first. |
 | `experimental` | 0 / 1 | 0 | Allow changing the newer-model and HID-lighting features, which are untested on real hardware. |
 | `logo_effect` | 0-3 | 1 | Lid logo: 0 Off, 1 Static, 2 Breathing, 3 Neon (newer models). |
 | `logo_color` | `#RRGGBB` | `#00AEC7` | Lid logo colour. |
+| `light_bar_effect` | 0-10 | 1 | Light bar: 0 Off, 1 Static, 2 Breathing, 3 Neon, 4 Wave, 5 Twinkling (newer models). Infinity Mirror instead of 5: 6 Snake, 7 Lightning, 8 Stack, 9 Motion point, 10 Zoom in. |
+| `light_bar_color` | `#RRGGBB` | `#00AEC7` | Light bar colour. |
+| `light_brightness` | 0-100 | 100 | Brightness of the HID lights (Lighting group). |
+| `light_speed` | 1-9 | 5 | Effect speed of the HID lights; lights with five speeds use half, rounded up. |
+| `light_left` | 0, 1 | 1 | Direction of the HID lights' moving effects: 1 right to left, 0 left to right. |
+| `light:<which>` | effect number, `#RRGGBB` | none | One line per HID light set in the app. |
+| `logo_restore`, `light_bar_restore`, `per_key_restore`, `light_zones_restore` | 0, 1 | 0 | Send the logo, the light bar, the per-key colours or the HID keyboard's zone colours again at start and after sleep. Becomes 1 when you set them in the app. |
 | `per_key` | comma-separated `#RRGGBB`, up to 126 | empty | Per-key keyboard colours by LED index, as last applied in the per-key window. |
 
 ### Keyboard
@@ -100,12 +109,12 @@ so the values here are only a record of the last state.
 |---|---|---|---|
 | `win_key` | 0, 1 | 1 | 1 = Windows and Menu keys work, 0 = locked by the firmware. |
 | `kb_timeout` | 0–255 seconds | 120 | Backlight off after this long without typing; 0 = never. The window offers 0, 30, 60 and 120. |
-| `kb_restore` | 0, 1 | 1 | Restore the keyboard lighting below at start and after sleep. A first start writes 0, because the current effect can't be read; it becomes 1 when you change the lighting in the window. |
-| `kb_effect` | 0 Static, 1 Breathing, 2 Neon, 3 Wave, 4 Shifting, 5 Zoom | 0 | Lighting effect. |
+| `kb_restore` | 0, 1 | 1 | Restore the keyboard lighting below at start and after sleep. A first start writes 0; it becomes 1 when you change the lighting in the window. |
+| `kb_effect` | 0 Static, 1 Breathing, 2 Neon, 3 Wave, 4 Shifting, 5 Zoom, 6 Meteor, 7 Twinkling | 0 | Lighting effect. 6 and 7 exist on models from about 2022 on. On the PT515-51: 1 Twinkling, 2 Breathing, 3 Wave, 4 Zoom, 5 Meteor. |
 | `kb_speed` | 1–9 | 4 | Effect speed. |
 | `kb_brightness` | 0–100 | 100 | Backlight brightness. The window uses steps of 25. |
-| `kb_direction` | 1 right to left, 2 left to right | 1 | Direction for Wave and Zoom. |
-| `kb_color` | `#RRGGBB` | `#00AEC7` | Color for Breathing, Neon and Zoom. |
+| `kb_direction` | 1 left to right, 2 right to left | 1 | Direction for Wave and Shifting. |
+| `kb_color` | `#RRGGBB` | `#00AEC7` | Color for the effects that take one. |
 | `zone1` … `zone4` | `#RRGGBB` | `#00AEC7` | Static color per zone (the PT515-51 has three). |
 
 ## Fan curves

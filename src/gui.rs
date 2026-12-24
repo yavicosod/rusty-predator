@@ -12,22 +12,26 @@
 //! Resource use: sensors are polled every 2 s only while the window is visible; when hidden in
 //! the tray the process just blocks in `GetMessage` and the hotkey thread blocks inside WMI.
 
-use crate::controller::{Capabilities, Controller, Error, TurboButton};
+use crate::controller::{Capabilities, Controller, Error, FanGuard, TurboButton};
 use crate::eco_limits::WindowsEcoLimiter;
 use crate::hid;
+use crate::hid::ec_hid::{ChargeWindow, OcProfile};
+use crate::models;
 use crate::protocol::{
-    decode_event, format_sensor, is_predator_key, kb_timeout_label, next_gpu_mode, running_gpu_mode, usb_charge_label,
-    Direction, FanGroup, FanMode, GpuMode, GpuOc, HwEvent, KbBacklight, KbEffect, LogoEffect, Rgb, Sensor,
-    KB_BRIGHTNESS_STEP, KB_MAX_BRIGHTNESS, KB_MAX_SPEED, KB_TIMEOUTS, KB_ZONES, SCAN_LAUNCH_APP1, SCAN_PREDATOR_KEY,
-    USB_CHARGE_FLOORS, VK_LAUNCH_APP1, VK_PREDATOR_KEY,
+    decode_event, decode_hid_key, format_sensor, is_predator_key, kb_timeout_label, next_gpu_mode, running_gpu_mode,
+    usb_charge_label, Direction, FanGroup, FanMode, GpuMode, GpuOc, HidKey, HwEvent, KbBacklight, KbEffect, LogoEffect,
+    OpMode, OpTransport, Rgb, Sensor, HOTKEY_USAGE_PAGE, KB_BRIGHTNESS_STEP, KB_MAX_BRIGHTNESS, KB_MAX_SPEED, KB_ZONES,
+    SCAN_LAUNCH_APP1, SCAN_MODE_KEY, SCAN_PREDATOR_KEY, USB_CHARGE_FLOORS, VK_LAUNCH_APP1, VK_PREDATOR_KEY,
 };
-use crate::settings;
+use crate::protocol::{AdaptiveCharging, FirmwareError, LightBarEffect, DUST_DEFENDER_BUSY};
+use crate::settings::{self, LightChoice};
 use crate::status_report;
 use crate::system::{
-    display_adapter_ids, firmware_ids, hidden_command, pending_gpu_mode, power_status, remember_pending_gpu_mode,
-    reveal_in_explorer, size_u32,
+    battery_charging, display_adapter_ids, firmware_ids, hidden_command, pending_gpu_mode, power_status,
+    remember_pending_gpu_mode, reveal_in_explorer, size_u32,
 };
 use crate::wmi::{EventStream, Wmi};
+use std::fmt::Write;
 use windows::core::{w, HSTRING, PCWSTR};
 use windows::Win32::Foundation::{
     GetLastError, COLORREF, ERROR_ALREADY_EXISTS, HWND, LPARAM, LRESULT, POINT, RECT, TRUE, WPARAM,
@@ -51,7 +55,7 @@ use windows::Win32::UI::HiDpi::GetDpiForSystem;
 use windows::Win32::UI::Input::KeyboardAndMouse::EnableWindow;
 use windows::Win32::UI::Input::{
     GetRawInputData, RegisterRawInputDevices, HRAWINPUT, RAWINPUT, RAWINPUTDEVICE, RAWINPUTHEADER, RIDEV_INPUTSINK,
-    RID_INPUT, RIM_TYPEKEYBOARD,
+    RID_INPUT, RIM_TYPEHID, RIM_TYPEKEYBOARD,
 };
 use windows::Win32::UI::Shell::{
     Shell_NotifyIconW, NIF_ICON, NIF_INFO, NIF_MESSAGE, NIF_TIP, NIIF_NONE, NIIF_NOSOUND, NIM_ADD, NIM_DELETE,
@@ -111,6 +115,21 @@ const ID_BATTERY_LIMIT: i32 = 171;
 const ID_LOGO_EFFECT: i32 = 172;
 const ID_LOGO_COLOR: i32 = 173;
 const ID_EXPERIMENTAL: i32 = 174;
+const ID_LIGHT_BAR_EFFECT: i32 = 175;
+const ID_LIGHT_BAR_COLOR: i32 = 176;
+const ID_DUST_DEFENDER: i32 = 177;
+const ID_DUST_STATUS: i32 = 178;
+const ID_ADAPTIVE: i32 = 179;
+const ID_EC_INFO: i32 = 180;
+const ID_EC_CHARGE: i32 = 181;
+const ID_LIGHT_BRIGHT: i32 = 182;
+const ID_LIGHT_SPEED: i32 = 183;
+const ID_LIGHT_DIR: i32 = 184;
+const ID_MODEL: i32 = 185;
+const ID_FN_LOCK: i32 = 186;
+const ID_FAN_NOTE: i32 = 187;
+const ID_BATTERY_INFO: i32 = 188;
+const ID_CHARGE_WINDOW: i32 = 189;
 // Tray menu items.
 const IDM_SHOW: usize = 200;
 const IDM_TURBO: usize = 201;
@@ -137,6 +156,18 @@ const TURBO_BUTTON_PERIOD_MS: u32 = 1000;
 /// Balanced/Eco fan curve tick (only while one of them is on, also when hidden in the tray).
 const TIMER_CURVE: usize = 3;
 const CURVE_PERIOD_MS: u32 = 2000;
+/// After a change of the power source: Windows and the firmware send several events per plug.
+const TIMER_POWER: usize = 4;
+const POWER_SETTLE_MS: u32 = 2500;
+/// After sleep the settings are sent a second time: the firmware may still be restoring its own.
+const TIMER_RESUME: usize = 5;
+const RESUME_AGAIN_MS: u32 = 6000;
+/// Two reports of one key press (firmware event, HID report, scan code) come this close together.
+const KEY_ECHO_MS: u64 = 300;
+/// The charge windows offered, in percent: charging stops at the first and starts again at the second.
+const CHARGE_WINDOWS: [(u8, u8); 5] = [(60, 50), (70, 60), (80, 50), (80, 70), (90, 80)];
+/// wParam of a `WM_APP_HWEVENT` that is no event, but asks to compare the Turbo flag.
+const CHECK_TURBO_FLAG: usize = usize::MAX;
 /// A `--toggle` this soon after a raw-input press of the PredatorSense button is the launcher's
 /// echo of that press (Explorer takes up to ~1 s to start it).
 const TOGGLE_ECHO_MS: u64 = 2500;
@@ -174,6 +205,7 @@ const PBT_APMRESUMEAUTOMATIC_: usize = 0x12;
 const FAN_MODES: [FanMode; 3] = [FanMode::Auto, FanMode::Max, FanMode::Custom];
 
 /// Everything the window procedure works with.
+#[allow(clippy::struct_excessive_bools, reason = "independent facts about the window and the session")]
 struct App {
     ctl: Controller<Wmi>,
     hwnd: HWND,
@@ -197,12 +229,19 @@ struct App {
     /// When the button was last handled from raw input; the `--toggle` request Explorer sends
     /// for the same press (remapped key) arrives later and must not toggle again.
     predator_key_pressed_at: Option<std::time::Instant>,
-    /// Opt-in diagnostics: `%APPDATA%\RustyPredator\debug` exists -> events go to debug.log.
-    debug: Option<(std::fs::File, std::time::Instant)>,
-    /// GPU mode in use since boot, and the one the firmware will use from the next start (the
-    /// running one unless it was switched since Windows started; `None` without a GPU mode switch).
+    /// When the mode key and the PredatorSense key were last handled (`KEY_ECHO_MS`).
+    mode_key_at: Option<std::time::Instant>,
+    /// GPU mode in use since boot, and the one the firmware will use from the next start (`None`
+    /// without a GPU mode switch). `gpu_mode_changed`: it was switched since Windows started.
     gpu_mode_running: GpuMode,
     gpu_mode_next: Option<GpuMode>,
+    gpu_mode_changed: bool,
+    /// The operating mode the mode key's own light shows.
+    mode_shown: Option<OpMode>,
+    /// The user was told that the battery charges past the limit.
+    limit_warned: bool,
+    /// Windows-key lock and backlight timeout of a USB keyboard, which replace the firmware's.
+    key_options: Option<hid::key_options::KeyOptions>,
     /// Acer HID lights found at start (`hid::detect`) and, per light, the effect (combo index)
     /// and colour last chosen here (the devices can't report them).
     lights: Vec<hid::Light>,
@@ -210,6 +249,8 @@ struct App {
     /// The open per-key window (default when closed) and the light it edits.
     per_key: HWND,
     per_key_light: usize,
+    /// The colours it shows; they go into the settings when applied.
+    per_key_colors: Vec<Rgb>,
 }
 
 /// UTF-16 string for Win32 calls.
@@ -278,6 +319,12 @@ const CLIENT_W: i32 = 460;
 const GROUP_X: i32 = 8;
 const GROUP_W: i32 = 444;
 const ROW_X: i32 = 20;
+/// Right end of the rows, as far from the window's edge as their left end.
+const ROW_END: i32 = CLIENT_W - ROW_X;
+/// Width of the Support report button.
+const DETECT_W: i32 = 110;
+/// Width of the status line: what the button next to it leaves.
+const STATUS_W: i32 = ROW_END - ROW_X - DETECT_W - GAP_X;
 const GAP_X: i32 = 6;
 const GAP_Y: i32 = 6;
 /// Space above a group's first row (its title) and below its last row.
@@ -344,6 +391,70 @@ fn row_height(items: &[(i32, bool)]) -> i32 {
     items.iter().filter(|(_, show)| *show).map(|(h, _)| *h).max().unwrap_or(0)
 }
 
+/// The read-only line under the firmware mode on EC HID models: the mode's GPU overclock profile
+/// and power limits.
+fn ec_oc_text(p: Option<OcProfile>) -> String {
+    let Some(p) = p else { return "GPU overclock of this mode: none".into() };
+    let mut text = format!("GPU +{}/+{} MHz", p.core_mhz, p.memory_mhz);
+    if let Some(w) = p.gpu_max_w {
+        let _ = write!(text, ", {w} W");
+    }
+    if let (Some(pl1), Some(pl2)) = (p.cpu_pl1_w, p.cpu_pl2_w) {
+        let _ = write!(text, "; CPU {pl1}/{pl2} W");
+    }
+    if p.whisper {
+        text += "; Whisper Mode";
+    }
+    text
+}
+
+/// A Custom fan speed as the window shows it: extra speed where the firmware adds it to Auto.
+fn fan_pct_text(caps: &Capabilities, pct: u8) -> String {
+    format!("{}{pct}%", if caps.fan_boost().is_some() { "+" } else { "" })
+}
+
+/// The HID keyboard whose colour zones fit the window's zone buttons, and their number.
+fn zoned_light(lights: &[hid::Light]) -> Option<(usize, usize)> {
+    lights.iter().map(hid::Light::color_zones).enumerate().find(|(_, zones)| (2..=KB_ZONES).contains(zones))
+}
+
+/// Lights that are HID devices of their own: their firmware controls answer too, but would write to
+/// the same light or to nothing.
+fn hide_wmi_twins(caps: &mut Capabilities, lights: &[hid::Light]) {
+    for id in lights.iter().filter_map(hid::Light::kyd100_id) {
+        match id {
+            0x80 | 0x83 | 0x84 => caps.logo = false,
+            0x20 | 0x22..=0x25 => caps.light_bars.clear(),
+            0x21 => {
+                caps.zones = 0;
+                caps.kb_effects = false;
+                caps.kb_zones_off = false;
+            }
+            _ => {}
+        }
+    }
+}
+
+/// The EC charge-window line, as read from the controller.
+fn ec_charge_text(w: Option<ChargeWindow>) -> String {
+    match w {
+        Some(w) if w.on => format!("Charge window: charging stops at {}%, starts below {}%", w.upper, w.lower),
+        _ => "Charge window: off".into(),
+    }
+}
+
+/// The read-only adaptive-charging line of the System section.
+fn adaptive_text(a: Option<AdaptiveCharging>) -> String {
+    match a {
+        None => "Adaptive charging: unknown".into(),
+        Some(a) if !a.on => "Adaptive charging: off".into(),
+        Some(a) if a.start.0 > 23 || a.stop.0 > 23 => "Adaptive charging: on, still learning when you charge".into(),
+        Some(AdaptiveCharging { start: (h1, m1), stop: (h2, m2), .. }) => {
+            format!("Adaptive charging: on, learned window {h1:02}:{m1:02} to {h2:02}:{m2:02}")
+        }
+    }
+}
+
 /// GPU modes the combo box offers, in its order: Automatic only where the firmware has it.
 fn gpu_modes(caps: &Capabilities) -> Vec<GpuMode> {
     let mut modes = vec![GpuMode::Hybrid, GpuMode::Discrete];
@@ -356,7 +467,17 @@ fn gpu_modes(caps: &Capabilities) -> Vec<GpuMode> {
 /// This laptop has a feature that needs Experimental to be changed (`Error::Experimental`):
 /// one of the newer firmware features, or an HID light (`has_lights`).
 fn has_experimental(caps: &Capabilities, has_lights: bool) -> bool {
-    caps.op_transport.is_some() || caps.battery_limit || caps.logo || caps.gpu_auto || has_lights
+    caps.op_transport.is_some()
+        || caps.battery_limit
+        || caps.logo
+        || caps.gpu_auto
+        || !caps.light_bars.is_empty()
+        || caps.dust_defender
+        || caps.kb_timeout_ec
+        || caps.kb_experimental()
+        || caps.fn_lock
+        || caps.kb_plain_brightness
+        || has_lights
 }
 
 /// First control id of the Lighting rows; light `i` uses `ID_LIGHT + 3*i` .. `+ 2`.
@@ -434,17 +555,6 @@ const fn key_pos(led: usize) -> (i32, i32) {
     let col = (led / 6) as i32;
     let row = 5 - (led % 6) as i32;
     (8 + col * (KEY_W + KEY_GAP), 8 + row * (KEY_H + KEY_GAP))
-}
-
-/// `debug.log` next to the settings, only when a file named `debug` exists there.
-fn open_debug_log() -> Option<(std::fs::File, std::time::Instant)> {
-    let dir = settings::path()?.parent()?.to_path_buf();
-    if !dir.join("debug").exists() {
-        return None;
-    }
-    let open = || std::fs::OpenOptions::new().create(true).append(true).open(dir.join("debug.log"));
-    let f = crate::system::as_plain_user(open).ok()?;
-    Some((f, std::time::Instant::now()))
 }
 
 /// Restart Windows in a few seconds (GPU mode changes need it).
@@ -614,17 +724,18 @@ impl App {
         y = self.build_fans(&caps, y);
         y = self.build_performance(&caps, y);
         y = self.build_keyboard(&caps, y);
-        y = self.build_lighting(y);
+        y = self.build_lighting(&caps, y);
         y = self.build_system(&caps, y);
         // Status line and the read-only Detect button (writes a full feature report).
         let bottom = self.row(
             y,
             &[
-                Ctl { kind: Kind::Label(""), id: ID_STATUS, w: 330, show: true },
-                Ctl { kind: Kind::Button("Detect"), id: ID_DETECT, w: 98, show: true },
+                Ctl { kind: Kind::Label(""), id: ID_STATUS, w: STATUS_W, show: true },
+                Ctl { kind: Kind::Button("Support report"), id: ID_DETECT, w: DETECT_W, show: true },
             ],
         );
-        self.fit_window(bottom);
+        // Below the last row, the same space as below a group's.
+        self.fit_window(bottom - GAP_Y + GROUP_BOTTOM);
     }
 
     /// Resize the window so its client area is `CLIENT_W` x `height` (96-DPI pixels).
@@ -666,8 +777,8 @@ impl App {
                     Ctl { kind: Kind::Radio("Auto", true), id: ID_FAN_RADIO + base, w: 52, show },
                     Ctl { kind: Kind::Radio("Max", false), id: ID_FAN_RADIO + base + 1, w: 48, show },
                     Ctl { kind: Kind::Radio("Custom", false), id: ID_FAN_RADIO + base + 2, w: 64, show },
-                    Ctl { kind: Kind::Slider(0, 100), id: ID_FAN_TRACK + base, w: 160, show },
-                    Ctl { kind: Kind::Label(""), id: ID_FAN_PCT + base, w: 36, show },
+                    Ctl { kind: Kind::Slider(0, 100), id: ID_FAN_TRACK + base, w: 144, show },
+                    Ctl { kind: Kind::Label(""), id: ID_FAN_PCT + base, w: 44, show },
                 ]
             })
             .collect();
@@ -677,8 +788,16 @@ impl App {
             w: 300,
             show: caps.coolboost,
         }];
+        let dust = [
+            Ctl { kind: Kind::Button("Dust Defender"), id: ID_DUST_DEFENDER, w: 120, show: caps.dust_defender },
+            Ctl { kind: Kind::Label(""), id: ID_DUST_STATUS, w: 260, show: caps.dust_defender },
+        ];
+        let has_note = caps.fan_slots != 0 && (caps.fan_boost().is_some() || caps.op_transport.is_some());
+        let note = [Ctl { kind: Kind::Label(""), id: ID_FAN_NOTE, w: 420, show: has_note }];
         let mut all: Vec<&[Ctl]> = rows.iter().map(Vec::as_slice).collect();
+        all.push(&note);
         all.push(&coolboost);
+        all.push(&dust);
         self.section("Fans", y, &all)
     }
 
@@ -694,12 +813,12 @@ impl App {
             Ctl { kind: Kind::Combo(&op_modes), id: ID_OP_MODE, w: 140, show: has_op },
         ];
         let modes = [
-            Ctl { kind: Kind::Toggle("Turbo", true), id: ID_TURBO, w: 58, show: turbo },
-            Ctl { kind: Kind::Toggle("Balanced", false), id: ID_BALANCED, w: 68, show: caps.fan_slots != 0 },
+            Ctl { kind: Kind::Toggle("Turbo", true), id: ID_TURBO, w: 56, show: turbo },
+            Ctl { kind: Kind::Toggle("Balanced", false), id: ID_BALANCED, w: 66, show: caps.fan_slots != 0 },
             // Eco's CPU/GPU limits work on any machine; its fan part follows the detected fans.
-            Ctl { kind: Kind::Toggle("Eco", false), id: ID_ECO, w: 50, show: true },
+            Ctl { kind: Kind::Toggle("Eco", false), id: ID_ECO, w: 48, show: true },
             Ctl { kind: Kind::Label("GPU OC"), id: -1, w: 44, show: caps.gpu_oc },
-            Ctl { kind: Kind::Combo(&oc_levels), id: ID_GPU_OC, w: 82, show: caps.gpu_oc },
+            Ctl { kind: Kind::Combo(&oc_levels), id: ID_GPU_OC, w: 76, show: caps.gpu_oc },
             Ctl { kind: Kind::Check("LCD overdrive"), id: ID_LCD, w: 100, show: caps.lcd_overdrive },
         ];
         let gpu_mode = [
@@ -707,16 +826,23 @@ impl App {
             Ctl { kind: Kind::Combo(&gpu_modes), id: ID_GPU_MODE, w: 150, show: caps.gpu_mode },
             Ctl { kind: Kind::Label(""), id: ID_GPU_MODE_NOTE, w: 200, show: caps.gpu_mode },
         ];
-        self.section("Performance", y, &[&modes, &firmware_mode, &gpu_mode])
+        let ec_info = [Ctl { kind: Kind::Label(""), id: ID_EC_INFO, w: 420, show: self.ctl.ec_hid.is_some() }];
+        self.section("Performance", y, &[&modes, &firmware_mode, &ec_info, &gpu_mode])
     }
 
     /// Lighting effect and its options, zone colors, Win key and backlight timeout.
     unsafe fn build_keyboard(&mut self, caps: &Capabilities, y: i32) -> i32 {
         let fx = caps.kb_effects;
-        let effects = KbEffect::ALL.map(KbEffect::label);
-        let directions = ["Right to left", "Left to right"];
-        let timeouts = KB_TIMEOUTS.map(kb_timeout_label);
-        let timeouts = timeouts.each_ref().map(String::as_str);
+        let plain = caps.kb_plain_brightness;
+        let effects: Vec<&str> = caps.effects().iter().map(|e| e.label(caps.kb_layout)).collect();
+        let directions = ["Left to right", "Right to left"];
+        let timeouts: Vec<String> = self.timeouts().iter().map(|&t| kb_timeout_label(t)).collect();
+        let timeouts: Vec<&str> = timeouts.iter().map(String::as_str).collect();
+        let (win_key, timeout) = match &self.key_options {
+            Some(k) => (caps.win_key || k.win_lock.is_some(), caps.kb_timeout || k.timeout_30s.is_some()),
+            None => (caps.win_key, caps.kb_timeout),
+        };
+        let hid_zones = zoned_light(&self.lights).map_or(0, |(_, zones)| zones);
         let zone_names: Vec<String> = (1..=KB_ZONES).map(|z| format!("Zone {z}")).collect();
         let effect_row = [
             Ctl { kind: Kind::Label("Effect"), id: -1, w: 44, show: fx },
@@ -725,19 +851,30 @@ impl App {
             Ctl { kind: Kind::Combo(&directions), id: ID_KB_DIR, w: 130, show: fx },
         ];
         let slider_row = [
-            Ctl { kind: Kind::Label("Brightness"), id: -1, w: 64, show: fx },
-            Ctl { kind: Kind::Slider(0, KB_MAX_BRIGHTNESS / KB_BRIGHTNESS_STEP), id: ID_KB_BRIGHT, w: 140, show: fx },
+            Ctl { kind: Kind::Label("Brightness"), id: -1, w: 64, show: fx || plain },
+            Ctl {
+                kind: Kind::Slider(0, KB_MAX_BRIGHTNESS / KB_BRIGHTNESS_STEP),
+                id: ID_KB_BRIGHT,
+                w: 140,
+                show: fx || plain,
+            },
             Ctl { kind: Kind::Label("Speed"), id: -1, w: 38, show: fx },
             Ctl { kind: Kind::Slider(1, KB_MAX_SPEED), id: ID_KB_SPEED, w: 150, show: fx },
         ];
         let mut swatches: Vec<Ctl> = (0..KB_ZONES)
-            .map(|z| Ctl { kind: Kind::Swatch(&zone_names[z]), id: row_id(ID_ZONE, z), w: 70, show: caps.has_zone(z) })
+            .map(|z| Ctl {
+                kind: Kind::Swatch(&zone_names[z]),
+                id: row_id(ID_ZONE, z),
+                w: 70,
+                show: caps.has_zone(z) || z < hid_zones,
+            })
             .collect();
         swatches.push(Ctl { kind: Kind::Swatch("Effect color"), id: ID_KB_COLOR, w: 116, show: fx });
         let keys_row = [
-            Ctl { kind: Kind::Check("Win key"), id: ID_WIN_KEY, w: 70, show: caps.win_key },
-            Ctl { kind: Kind::Label("Backlight off when idle"), id: -1, w: 136, show: caps.kb_timeout },
-            Ctl { kind: Kind::Combo(&timeouts), id: ID_KB_TIMEOUT, w: 90, show: caps.kb_timeout },
+            Ctl { kind: Kind::Check("Win key"), id: ID_WIN_KEY, w: 70, show: win_key },
+            Ctl { kind: Kind::Label("Backlight off when idle"), id: -1, w: 136, show: timeout },
+            Ctl { kind: Kind::Combo(&timeouts), id: ID_KB_TIMEOUT, w: 90, show: timeout },
+            Ctl { kind: Kind::Check("Fn lock"), id: ID_FN_LOCK, w: 70, show: caps.fn_lock },
         ];
         let logo_effects = LogoEffect::ALL.map(LogoEffect::label);
         let logo_row = [
@@ -748,8 +885,17 @@ impl App {
         self.section("Keyboard", y, &[&effect_row, &slider_row, &swatches, &keys_row, &logo_row])
     }
 
-    /// One row per HID light: effect, colour and, for per-key keyboards, the per-key window.
-    unsafe fn build_lighting(&mut self, y: i32) -> i32 {
+    /// The EC light bar, then one row per HID light: effect, colour and, for per-key keyboards, the
+    /// per-key window.
+    unsafe fn build_lighting(&mut self, caps: &Capabilities, y: i32) -> i32 {
+        let bar = !caps.light_bars.is_empty();
+        let bar_effects: Vec<&str> =
+            LightBarEffect::offered(&caps.light_bars).into_iter().map(LightBarEffect::label).collect();
+        let bar_row = vec![
+            Ctl { kind: Kind::Label("Light bar"), id: -1, w: 140, show: bar },
+            Ctl { kind: Kind::Combo(&bar_effects), id: ID_LIGHT_BAR_EFFECT, w: 110, show: bar },
+            Ctl { kind: Kind::Swatch("Color"), id: ID_LIGHT_BAR_COLOR, w: 70, show: bar },
+        ];
         let lights = self.lights.clone();
         let names: Vec<String> = lights.iter().map(hid::Light::name).collect();
         let effects: Vec<Vec<&str>> = lights.iter().map(hid::Light::effects).collect();
@@ -770,7 +916,17 @@ impl App {
                 ]
             })
             .collect();
-        let rows: Vec<&[Ctl]> = rows.iter().map(Vec::as_slice).collect();
+        // Shared by every HID light.
+        let has_lights = !lights.is_empty();
+        let look_row = vec![
+            Ctl { kind: Kind::Label("Brightness"), id: -1, w: 64, show: has_lights },
+            Ctl { kind: Kind::Slider(0, 100), id: ID_LIGHT_BRIGHT, w: 110, show: has_lights },
+            Ctl { kind: Kind::Label("Speed"), id: -1, w: 40, show: has_lights },
+            Ctl { kind: Kind::Slider(1, 9), id: ID_LIGHT_SPEED, w: 90, show: has_lights },
+            Ctl { kind: Kind::Combo(&["Right to left", "Left to right"]), id: ID_LIGHT_DIR, w: 110, show: has_lights },
+        ];
+        let rows: Vec<&[Ctl]> =
+            std::iter::once(&bar_row).chain(&rows).chain(std::iter::once(&look_row)).map(Vec::as_slice).collect();
         self.section("Lighting", y, &rows)
     }
 
@@ -789,49 +945,54 @@ impl App {
             w: 260,
             show: caps.battery_limit,
         }];
+        let cycles = caps.battery_limit && self.ctl.battery_cycles.is_some();
+        let battery_info = [Ctl { kind: Kind::Label(""), id: ID_BATTERY_INFO, w: 420, show: cycles }];
+        let window_names: Vec<String> = std::iter::once("Off".to_string())
+            .chain(CHARGE_WINDOWS.map(|(upper, lower)| format!("Stop at {upper}%, start at {lower}%")))
+            .collect();
+        let window_names: Vec<&str> = window_names.iter().map(String::as_str).collect();
+        let settable = self.ctl.charge_window_settable();
+        let charge_window = [
+            Ctl { kind: Kind::Label("Charge window"), id: -1, w: 90, show: settable },
+            Ctl { kind: Kind::Combo(&window_names), id: ID_CHARGE_WINDOW, w: 190, show: settable },
+        ];
+        let adaptive = [Ctl { kind: Kind::Label(""), id: ID_ADAPTIVE, w: 380, show: caps.adaptive_charging }];
+        let ec_charge = [Ctl { kind: Kind::Label(""), id: ID_EC_CHARGE, w: 380, show: self.ctl.ec_charge.is_some() }];
         let experimental = [Ctl {
             kind: Kind::Check("Experimental features (untested on this model)"),
             id: ID_EXPERIMENTAL,
             w: 320,
-            show: has_experimental(caps, !self.lights.is_empty()),
+            show: has_experimental(caps, !self.lights.is_empty() || self.key_options.is_some() || settable),
         }];
-        self.section("System", y, &[&row, &battery, &experimental])
+        // How well the app knows this laptop (`models`).
+        let about = caps.model.describe(&firmware_ids().0);
+        let model = [Ctl { kind: Kind::Label(&about), id: ID_MODEL, w: 420, show: true }];
+        let rows: [&[Ctl]; 8] =
+            [&row, &battery, &battery_info, &charge_window, &ec_charge, &adaptive, &experimental, &model];
+        self.section("System", y, &rows)
     }
 
     /// Reflect controller state in the controls without triggering handlers.
     unsafe fn sync(&mut self) {
         self.syncing = true;
         let s = self.ctl.settings.clone();
-        for g in FanGroup::ALL {
-            let base = fan_row(g);
-            let mode = self.ctl.effective_fan_mode(g);
-            for (i, m) in (0..).zip(FAN_MODES) {
-                self.set_checked(ID_FAN_RADIO + base + i, m == mode);
-            }
-            // The slider shows the user's own speed, also while a curve drives the fans.
-            let pct = s.fan_pct[g.index()];
-            send(item(self.hwnd, ID_FAN_TRACK + base), TBM_SETPOS_, 1, pct as isize);
-            let _ = SetWindowTextW(item(self.hwnd, ID_FAN_PCT + base), &wide(&format!("{pct}%")));
-        }
+        self.sync_fans();
         self.set_checked(ID_TURBO, s.turbo);
         self.set_checked(ID_ECO, s.eco);
         self.set_checked(ID_BALANCED, s.balanced);
-        // The fan curve runs only while Balanced or Eco is on.
-        if self.ctl.active_curve().is_some() {
-            SetTimer(Some(self.hwnd), TIMER_CURVE, CURVE_PERIOD_MS, None);
-        } else {
-            let _ = KillTimer(Some(self.hwnd), TIMER_CURVE);
-        }
         self.set_combo_sel(ID_GPU_OC, self.ctl.effective_gpu_oc() as usize);
         self.set_checked(ID_LCD, s.lcd_overdrive);
         self.set_checked(ID_COOLBOOST, s.coolboost);
-        self.set_checked(ID_WIN_KEY, s.win_key);
+        let usb = self.key_options.as_ref().map(|k| (k.win_lock, k.timeout_30s)).unwrap_or_default();
+        self.set_checked(ID_WIN_KEY, usb.0.map_or(s.win_key, |locked| !locked));
+        self.set_checked(ID_FN_LOCK, self.ctl.fn_lock == Some(true));
         self.set_checked(ID_BOOT, s.boot_animation);
         // A value the combo box does not offer shows as no selection.
-        let timeout = KB_TIMEOUTS.iter().position(|&t| t == s.kb_timeout).unwrap_or(usize::MAX);
+        let idle = usb.1.map_or(s.kb_timeout, |on| if on { 30 } else { 0 });
+        let timeout = self.timeouts().iter().position(|&t| t == idle).unwrap_or(usize::MAX);
         self.set_combo_sel(ID_KB_TIMEOUT, timeout);
-        let usb = USB_CHARGE_FLOORS.iter().position(|&f| f == s.usb_charge).unwrap_or(usize::MAX);
-        self.set_combo_sel(ID_USB_CHARGE, usb);
+        let floor = USB_CHARGE_FLOORS.iter().position(|&f| f == s.usb_charge).unwrap_or(usize::MAX);
+        self.set_combo_sel(ID_USB_CHARGE, floor);
         let modes = gpu_modes(&self.ctl.caps);
         let gpu_mode = self.gpu_mode_next.and_then(|m| modes.iter().position(|x| *x == m)).unwrap_or(usize::MAX);
         self.set_combo_sel(ID_GPU_MODE, gpu_mode);
@@ -843,7 +1004,36 @@ impl App {
         self.set_combo_sel(ID_OP_MODE, op);
         self.set_checked(ID_BATTERY_LIMIT, self.ctl.battery_limit_on);
         self.set_combo_sel(ID_LOGO_EFFECT, s.logo_effect as usize);
-        for id in [ID_OP_MODE, ID_BATTERY_LIMIT, ID_LOGO_EFFECT, ID_LOGO_COLOR] {
+        let bar = LightBarEffect::offered(&caps.light_bars).iter().position(|e| *e == s.light_bar_effect);
+        self.set_combo_sel(ID_LIGHT_BAR_EFFECT, bar.unwrap_or(usize::MAX));
+        self.sync_battery();
+        let _ = SetWindowTextW(item(self.hwnd, ID_ADAPTIVE), &wide(&adaptive_text(self.ctl.adaptive)));
+        let _ = SetWindowTextW(item(self.hwnd, ID_EC_INFO), &wide(&ec_oc_text(self.ctl.ec_oc)));
+        let _ = SetWindowTextW(item(self.hwnd, ID_EC_CHARGE), &wide(&ec_charge_text(self.ctl.ec_charge)));
+        if self.ctl.caps.kb_timeout_ec || usb.1.is_some() {
+            let _ = EnableWindow(item(self.hwnd, ID_KB_TIMEOUT), experimental);
+        }
+        if usb.0.is_some() {
+            let _ = EnableWindow(item(self.hwnd, ID_WIN_KEY), experimental);
+        }
+        let _ = EnableWindow(item(self.hwnd, ID_BATTERY_LIMIT), experimental && !self.ctl.battery_calibrating);
+        for id in [
+            ID_OP_MODE,
+            ID_FN_LOCK,
+            ID_CHARGE_WINDOW,
+            ID_LOGO_EFFECT,
+            ID_LOGO_COLOR,
+            ID_LIGHT_BAR_EFFECT,
+            ID_LIGHT_BAR_COLOR,
+            ID_DUST_DEFENDER,
+        ] {
+            let _ = EnableWindow(item(self.hwnd, id), experimental);
+        }
+        let _ = InvalidateRect(Some(item(self.hwnd, ID_LIGHT_BAR_COLOR)), None, true);
+        send(item(self.hwnd, ID_LIGHT_BRIGHT), TBM_SETPOS_, 1, s.light_brightness as isize);
+        send(item(self.hwnd, ID_LIGHT_SPEED), TBM_SETPOS_, 1, s.light_speed as isize);
+        self.set_combo_sel(ID_LIGHT_DIR, usize::from(!s.light_left));
+        for id in [ID_LIGHT_BRIGHT, ID_LIGHT_SPEED, ID_LIGHT_DIR] {
             let _ = EnableWindow(item(self.hwnd, id), experimental);
         }
         for i in 0..self.light_state.len() {
@@ -855,33 +1045,167 @@ impl App {
         }
         // The note is hidden on models without a GPU mode switch.
         let note = match self.gpu_mode_next {
-            Some(next) if next != self.gpu_mode_running => format!("Restart to switch to {}", next.label()),
+            Some(next) if self.gpu_mode_changed && next != self.gpu_mode_running => {
+                format!("Restart to switch to {}", next.label())
+            }
             _ => format!("Running: {}", self.gpu_mode_running.label()),
         };
         let _ = SetWindowTextW(item(self.hwnd, ID_GPU_MODE_NOTE), &wide(&note));
-        self.set_combo_sel(ID_KB_EFFECT, s.kb.effect as usize);
+        let effect = self.ctl.caps.effects().iter().position(|e| *e == s.kb.effect).unwrap_or(usize::MAX);
+        self.set_combo_sel(ID_KB_EFFECT, effect);
         // Directions are 1-based.
         self.set_combo_sel(ID_KB_DIR, s.kb.direction as usize - 1);
-        // The brightness slider counts steps of KB_BRIGHTNESS_STEP (rounded to the nearest).
-        let brightness_step = (s.kb.brightness + KB_BRIGHTNESS_STEP / 2) / KB_BRIGHTNESS_STEP;
-        send(item(self.hwnd, ID_KB_BRIGHT), TBM_SETPOS_, 1, brightness_step as isize);
-        send(item(self.hwnd, ID_KB_SPEED), TBM_SETPOS_, 1, s.kb.speed.max(1) as isize);
-        if self.ctl.caps.kb_effects {
-            let effect = s.kb.effect;
-            let _ = EnableWindow(item(self.hwnd, ID_KB_DIR), effect.uses_direction());
-            let _ = EnableWindow(item(self.hwnd, ID_KB_SPEED), effect != KbEffect::Static);
-            let _ = EnableWindow(item(self.hwnd, ID_KB_COLOR), effect.uses_color());
-            for z in 0..KB_ZONES {
-                let _ = EnableWindow(item(self.hwnd, row_id(ID_ZONE, z)), effect == KbEffect::Static);
-            }
-        }
+        self.sync_keyboard(&s);
         for id in (ID_ZONE..row_id(ID_ZONE, KB_ZONES)).chain([ID_KB_COLOR, ID_LOGO_COLOR]) {
             let _ = InvalidateRect(Some(item(self.hwnd, id)), None, true);
         }
+        self.show_mode_on_key();
         self.syncing = false;
     }
 
+    /// `sync` for the keyboard's sliders, and which of its controls can be used.
+    unsafe fn sync_keyboard(&self, s: &settings::Settings) {
+        let experimental = s.experimental;
+        // The brightness slider counts steps of KB_BRIGHTNESS_STEP (rounded to the nearest).
+        let plain = self.ctl.caps.kb_plain_brightness;
+        let brightness = if plain { self.ctl.kb_plain_brightness.unwrap_or(0) } else { s.kb.brightness };
+        let brightness_step = (brightness.min(KB_MAX_BRIGHTNESS) + KB_BRIGHTNESS_STEP / 2) / KB_BRIGHTNESS_STEP;
+        send(item(self.hwnd, ID_KB_BRIGHT), TBM_SETPOS_, 1, brightness_step as isize);
+        send(item(self.hwnd, ID_KB_SPEED), TBM_SETPOS_, 1, s.kb.speed.max(1) as isize);
+        if self.ctl.caps.kb_effects {
+            let (effect, layout) = (s.kb.effect, self.ctl.caps.kb_layout);
+            let unlocked = experimental || !self.ctl.caps.kb_experimental();
+            let _ = EnableWindow(item(self.hwnd, ID_KB_EFFECT), unlocked);
+            let _ = EnableWindow(item(self.hwnd, ID_KB_BRIGHT), unlocked);
+            let _ = EnableWindow(item(self.hwnd, ID_KB_DIR), unlocked && effect.uses_direction(layout));
+            let _ = EnableWindow(item(self.hwnd, ID_KB_SPEED), unlocked && effect != KbEffect::Static);
+            let _ = EnableWindow(item(self.hwnd, ID_KB_COLOR), unlocked && effect.uses_color(layout));
+            for z in 0..KB_ZONES {
+                let _ = EnableWindow(item(self.hwnd, row_id(ID_ZONE, z)), unlocked && effect == KbEffect::Static);
+            }
+        }
+        if plain {
+            let _ = EnableWindow(item(self.hwnd, ID_KB_BRIGHT), experimental);
+        }
+        if zoned_light(&self.lights).is_some() {
+            for z in 0..KB_ZONES {
+                let _ = EnableWindow(item(self.hwnd, row_id(ID_ZONE, z)), experimental);
+            }
+        }
+    }
+
+    /// `sync` for the Fans group, and the timer behind it.
+    unsafe fn sync_fans(&self) {
+        for g in FanGroup::ALL {
+            let base = fan_row(g);
+            let mode = self.ctl.effective_fan_mode(g);
+            for (i, m) in (0..).zip(FAN_MODES) {
+                self.set_checked(ID_FAN_RADIO + base + i, m == mode);
+            }
+            // The slider shows the user's own speed, also while a curve drives the fans.
+            let pct = self.ctl.settings.fan_pct[g.index()];
+            send(item(self.hwnd, ID_FAN_TRACK + base), TBM_SETPOS_, 1, pct as isize);
+            let _ = SetWindowTextW(item(self.hwnd, ID_FAN_PCT + base), &wide(&fan_pct_text(&self.ctl.caps, pct)));
+            for id in [ID_FAN_RADIO, ID_FAN_RADIO + 1, ID_FAN_RADIO + 2, ID_FAN_TRACK] {
+                let _ = EnableWindow(item(self.hwnd, id + base), !self.ctl.fans_locked());
+            }
+        }
+        let note = match self.ctl.op_mode {
+            Some(m) if self.ctl.fans_locked() => format!("The firmware mode {} keeps the fans on Auto.", m.label()),
+            _ if self.ctl.caps.fan_boost().is_some() => {
+                "Custom and the fan curves add speed to Auto: 0% is Auto, 100% is full speed.".into()
+            }
+            _ => String::new(),
+        };
+        let _ = SetWindowTextW(item(self.hwnd, ID_FAN_NOTE), &wide(&note));
+        // The fan timer runs only while a curve or a Custom speed needs it.
+        if self.ctl.needs_fan_tick() {
+            SetTimer(Some(self.hwnd), TIMER_CURVE, CURVE_PERIOD_MS, None);
+        } else {
+            let _ = KillTimer(Some(self.hwnd), TIMER_CURVE);
+        }
+    }
+
+    /// `sync` for the charge window and the battery line.
+    unsafe fn sync_battery(&self) {
+        let window = match self.ctl.ec_charge {
+            Some(w) if w.on => {
+                CHARGE_WINDOWS.iter().position(|&c| c == (w.upper, w.lower)).map_or(usize::MAX, |i| i + 1)
+            }
+            _ => 0,
+        };
+        self.set_combo_sel(ID_CHARGE_WINDOW, window);
+        let cycles = self.ctl.battery_cycles.map_or(String::new(), |n| format!("Battery: {n} charge cycles"));
+        let running = if self.ctl.battery_calibrating { ", calibration running" } else { "" };
+        let _ = SetWindowTextW(item(self.hwnd, ID_BATTERY_INFO), &wide(&(cycles + running)));
+    }
+
+    /// The backlight timeouts offered: a USB keyboard has only its own 30 s.
+    fn timeouts(&self) -> &'static [u8] {
+        if self.key_options.as_ref().is_some_and(|k| k.timeout_30s.is_some()) {
+            &[0, 30]
+        } else {
+            self.ctl.caps.kb_timeouts()
+        }
+    }
+
+    /// The effect chosen for light `i`, if it was set in this app.
+    fn light_choice(&self, i: usize) -> Option<&LightChoice> {
+        let key = self.lights.get(i)?.key();
+        self.ctl.settings.lights.iter().find(|l| l.key == key)
+    }
+
+    /// The mode key with a light of its own shows the operating mode's colour. Acer's app does this
+    /// after a change; left alone once the user has given that light an effect.
+    fn show_mode_on_key(&mut self) {
+        let mode = self.ctl.op_mode;
+        if self.ctl.caps.op_transport != Some(OpTransport::EcHid)
+            || !self.ctl.settings.experimental
+            || mode == self.mode_shown
+        {
+            return;
+        }
+        self.mode_shown = mode;
+        let light = (0..self.lights.len()).find(|&i| self.lights[i].kyd100_id() == Some(hid::kyd100::MODE_KEY));
+        if let (Some(i), Some(mode)) = (light, mode) {
+            if self.light_choice(i).is_none() {
+                if let Err(e) = self.lights[i].show_mode(mode) {
+                    crate::log::line(&format!("mode key light: {e}"));
+                }
+            }
+        }
+    }
+
+    /// Send the HID lights set in this app again: the devices forget them when they lose power.
+    fn restore_lights(&self) -> Result<(), Error> {
+        let s = &self.ctl.settings;
+        if !s.experimental {
+            return Ok(());
+        }
+        let look = self.look();
+        let zoned = zoned_light(&self.lights).filter(|_| s.restore_light_zones);
+        let mut result = Ok(());
+        for (i, light) in self.lights.iter().enumerate() {
+            let sent = if light.keys().is_some() && s.restore_per_key && !s.per_key.is_empty() {
+                light.apply_keys(&s.per_key, look)
+            } else if let Some((_, zones)) = zoned.filter(|(zi, _)| *zi == i) {
+                light.apply_zones(&s.zones[..zones], look)
+            } else if let Some(choice) = self.light_choice(i) {
+                match light.effect_values().iter().position(|v| *v == choice.effect) {
+                    Some(index) => light.apply(index, choice.color, look),
+                    None => Ok(()),
+                }
+            } else {
+                Ok(())
+            };
+            result = result.and(sent);
+        }
+        result
+    }
+
+    /// Show `text` in the status line; it goes into the log too (every action and its result).
     unsafe fn set_status(&self, text: &str) {
+        crate::log::line(text);
         let _ = SetWindowTextW(item(self.hwnd, ID_STATUS), &wide(text));
     }
 
@@ -910,6 +1234,10 @@ impl App {
                 let _ = SetWindowTextW(item(self.hwnd, row_id(ID_SENSOR, i)), &wide(&text));
                 self.sensor_text[i] = text;
             }
+        }
+        if self.ctl.caps.dust_defender {
+            let text = if self.ctl.dust_defender_running() { "Running: the fans stop by themselves" } else { "" };
+            let _ = SetWindowTextW(item(self.hwnd, ID_DUST_STATUS), &wide(text));
         }
     }
 
@@ -941,19 +1269,19 @@ impl App {
     /// polling when the firmware refuses that mode. Also run after sleep, in case the firmware
     /// cleared the mode.
     unsafe fn watch_turbo_button(&self) {
-        let want = self.ctl.caps.turbo_flag && self.ctl.settings.turbo_button;
+        let want = self.ctl.caps.turbo_button() && self.ctl.settings.turbo_button;
         // Also sent when not wanted: clears a mode left on by a crash.
         let events = self.ctl.set_turbo_events(want).is_ok() && want;
-        if want && !events {
+        if want && !events && self.ctl.caps.turbo_flag {
             SetTimer(Some(self.hwnd), TIMER_TURBO_BUTTON, TURBO_BUTTON_PERIOD_MS, None);
         } else {
             let _ = KillTimer(Some(self.hwnd), TIMER_TURBO_BUTTON);
         }
     }
 
-    /// The Turbo button's event, or a poll tick.
-    unsafe fn on_turbo_button(&mut self) {
-        let r = self.ctl.poll_turbo_button();
+    /// The Turbo button's event (`pressed`), or a comparison of the firmware's Turbo flag.
+    unsafe fn on_turbo_button(&mut self, pressed: bool) {
+        let r = if pressed { self.ctl.turbo_key() } else { self.ctl.poll_turbo_button() };
         let msg = match &r {
             Ok(TurboButton::Unchanged) => return,
             Ok(TurboButton::On) => "Turbo on (button)".to_string(),
@@ -969,21 +1297,13 @@ impl App {
         self.done(Ok(()), &msg);
     }
 
-    /// Append a line to debug.log, if diagnostics are on.
-    fn debug_log(&mut self, msg: &str) {
-        use std::io::Write;
-        if let Some((f, t0)) = &mut self.debug {
-            let _ = writeln!(f, "{:9.3}s  {msg}", t0.elapsed().as_secs_f64());
-        }
-    }
-
     /// PredatorSense button: bring the window up, or hide it if it is already in front.
     unsafe fn toggle_window_from_button(&mut self) {
         let visible = IsWindowVisible(self.hwnd).as_bool();
         let iconic = IsIconic(self.hwnd).as_bool();
         let fg = GetForegroundWindow();
         let front = visible && !iconic && fg == self.hwnd;
-        self.debug_log(&format!(
+        crate::log::debug(&format!(
             "predator_key: visible={visible} iconic={iconic} foreground={:?} ours={:?} -> {}",
             fg.0,
             self.hwnd.0,
@@ -996,7 +1316,63 @@ impl App {
         }
     }
 
-    /// `WM_INPUT`: react to the PredatorSense button's key-down (once per press).
+    /// The mode key: the next operating mode. One press may arrive in two ways.
+    unsafe fn on_mode_key(&mut self) {
+        let echo = std::time::Duration::from_millis(KEY_ECHO_MS);
+        if self.ctl.caps.op_transport.is_none() || self.mode_key_at.is_some_and(|t| t.elapsed() < echo) {
+            return;
+        }
+        self.mode_key_at = Some(std::time::Instant::now());
+        let r = self.ctl.mode_key();
+        // Switching may take longer than the echo needs to arrive.
+        self.mode_key_at = Some(std::time::Instant::now());
+        let msg = match &r {
+            Ok(m) => format!("Firmware mode: {} (mode key)", m.label()),
+            Err(e) => e.to_string(),
+        };
+        self.notify_if_hidden(&msg);
+        self.done(r.map(drop), &msg);
+    }
+
+    /// Ask for the keyboard's and the hotkey device's input, also while in the background.
+    unsafe fn register_keys(&self) {
+        // Keyboard raw input (also when in the background) for the PredatorSense button.
+        // HID usage page 1 (generic desktop), usage 6 (keyboard).
+        let kbd = RAWINPUTDEVICE { usUsagePage: 0x01, usUsage: 0x06, dwFlags: RIDEV_INPUTSINK, hwndTarget: self.hwnd };
+        if RegisterRawInputDevices(&[kbd], size_u32::<RAWINPUTDEVICE>()).is_err() {
+            self.set_status("PredatorSense button unavailable (raw input registration failed)");
+        }
+        // On its own, so that a failure doesn't take the keyboard with it.
+        let hotkeys = RAWINPUTDEVICE { usUsagePage: HOTKEY_USAGE_PAGE, usUsage: 0x01, ..kbd };
+        if let Err(e) = RegisterRawInputDevices(&[hotkeys], size_u32::<RAWINPUTDEVICE>()) {
+            crate::log::line(&format!("hotkey device registration failed: {e}"));
+        }
+    }
+
+    /// The GPU mode for the next start, as far as it can be told.
+    fn read_gpu_mode(&mut self) {
+        if self.ctl.caps.gpu_mode {
+            let pending = pending_gpu_mode();
+            // Without a list of modes the firmware's value can't be trusted: it reads Discrete after
+            // every start on the PT515-51.
+            let setting = if self.ctl.caps.gpu_modes_listed { self.ctl.gpu_mode_setting() } else { None };
+            self.gpu_mode_next = Some(next_gpu_mode(self.gpu_mode_running, pending, setting));
+            self.gpu_mode_changed = pending.is_some();
+        }
+    }
+
+    /// The PredatorSense key was pressed.
+    unsafe fn on_sense_key(&mut self) {
+        let echo = std::time::Duration::from_millis(KEY_ECHO_MS);
+        if self.predator_key_pressed_at.is_some_and(|t| t.elapsed() < echo) {
+            return;
+        }
+        self.predator_key_pressed_at = Some(std::time::Instant::now());
+        self.toggle_window_from_button();
+    }
+
+    /// `WM_INPUT`: react to the key-down of the PredatorSense button and the mode key, as keyboard
+    /// keys or as reports of the hotkey device (`HOTKEY_USAGE_PAGE`).
     unsafe fn on_raw_input(&mut self, lp: LPARAM) {
         let mut ri = RAWINPUT::default();
         let mut size = size_u32::<RAWINPUT>();
@@ -1008,6 +1384,19 @@ impl App {
             &raw mut size,
             header_size,
         );
+        if n != u32::MAX && ri.header.dwType == RIM_TYPEHID.0 {
+            // The reports follow the two counters; what doesn't fit into RAWINPUT was refused above.
+            let start = (&raw const ri.data.hid.bRawData).cast::<u8>();
+            let room = (&raw const ri).cast::<u8>().add(size_of::<RAWINPUT>()).offset_from_unsigned(start);
+            let report = std::slice::from_raw_parts(start, room.min(ri.data.hid.dwSizeHid as usize));
+            crate::log::debug(&format!("hotkey report {report:02X?}"));
+            match decode_hid_key(report) {
+                Some(HidKey::Mode) => self.on_mode_key(),
+                Some(HidKey::Sense) => self.on_sense_key(),
+                None => {}
+            }
+            return;
+        }
         if n == u32::MAX || ri.header.dwType != RIM_TYPEKEYBOARD.0 {
             return;
         }
@@ -1015,20 +1404,23 @@ impl App {
         // Log anything that looks like the button (original or remapped codes, see is_predator_key).
         let maybe_button = matches!(k.VKey, VK_PREDATOR_KEY | VK_LAUNCH_APP1)
             || matches!(k.MakeCode, SCAN_PREDATOR_KEY | SCAN_LAUNCH_APP1);
-        if self.debug.is_some() && maybe_button {
+        if crate::log::verbose() && maybe_button {
             let line = format!(
                 "raw input: make={:#04x} flags={:#x} vkey={:#04x} message={:#x} device={:?} held={}",
                 k.MakeCode, k.Flags, k.VKey, k.Message, ri.header.hDevice.0, self.predator_key_held
             );
-            self.debug_log(&line);
+            crate::log::debug(&line);
         }
-        if !is_predator_key(k.MakeCode, u32::from(k.Flags) & RI_KEY_E0 != 0, k.VKey) {
+        let (e0, down) = (u32::from(k.Flags) & RI_KEY_E0 != 0, u32::from(k.Flags) & RI_KEY_BREAK == 0);
+        if e0 && down && k.MakeCode == SCAN_MODE_KEY {
+            self.on_mode_key();
             return;
         }
-        let down = u32::from(k.Flags) & RI_KEY_BREAK == 0;
+        if !is_predator_key(k.MakeCode, e0, k.VKey) {
+            return;
+        }
         if down && !self.predator_key_held {
-            self.predator_key_pressed_at = Some(std::time::Instant::now());
-            self.toggle_window_from_button();
+            self.on_sense_key();
         }
         self.predator_key_held = down;
     }
@@ -1077,11 +1469,11 @@ impl App {
             let _ = AppendMenuW(menu, MF_STRING | check(s.balanced), IDM_BALANCED, w!("Balanced"));
         }
         let _ = AppendMenuW(menu, MF_STRING | check(s.eco), IDM_ECO, w!("Eco"));
-        if self.ctl.caps.turbo_flag {
+        if self.ctl.caps.turbo_button() {
             let _ = AppendMenuW(menu, MF_STRING | check(s.turbo_button), IDM_TURBO_BUTTON, w!("Watch Turbo button"));
         }
         let _ = AppendMenuW(menu, MF_SEPARATOR, 0, None);
-        let _ = AppendMenuW(menu, MF_STRING, IDM_DETECT, w!("Detect features"));
+        let _ = AppendMenuW(menu, MF_STRING, IDM_DETECT, w!("Support report"));
         let _ = AppendMenuW(menu, MF_STRING, IDM_EXIT, w!("Exit"));
         let mut pt = POINT::default();
         let _ = GetCursorPos(&raw mut pt);
@@ -1129,7 +1521,7 @@ impl App {
         }
         let detail = match m {
             GpuMode::Hybrid => {
-                "The Intel GPU drives the screen and the NVIDIA GPU works on demand: \
+                "The integrated GPU drives the screen and the NVIDIA GPU works on demand: \
                  longer battery life, slightly lower game performance."
             }
             GpuMode::Discrete => {
@@ -1153,9 +1545,10 @@ impl App {
         let r = self.ctl.set_gpu_mode(m);
         if r.is_ok() {
             self.gpu_mode_next = Some(m);
+            self.gpu_mode_changed = true;
             // So the box still shows the switch if the app is restarted before Windows is.
             if let Err(e) = remember_pending_gpu_mode(m as u8) {
-                self.debug_log(&format!("could not remember the GPU mode switch: {e}"));
+                crate::log::debug(&format!("could not remember the GPU mode switch: {e}"));
             }
         }
         let msg = match (&r, answer == IDYES) {
@@ -1197,30 +1590,33 @@ impl App {
         }
     }
 
-    /// Read-only: run the exhaustive feature sweep, write it next to the settings file, and open
-    /// Explorer on it. Uses its own short-lived WMI connection; writes nothing to the firmware.
+    /// Read-only: write the support report (`status_report::support_report`: the feature sweep,
+    /// Windows version, settings and log) next to the settings file, open Explorer on it and say
+    /// to send it. Uses its own short-lived WMI connection; writes nothing to the firmware.
     unsafe fn detect_features(&mut self) {
-        let (product, bios) = firmware_ids();
-        let text = match Wmi::connect() {
-            Ok(w) => status_report::detect(w, &product, &bios, &hid::bus::list()).0,
-            Err(e) => format!("error: {e}\n"),
-        };
+        crate::log::line("support report requested");
+        let text = status_report::support_report(self.ctl.ec_hid.as_ref());
         let Some(dir) = settings::path().and_then(|p| p.parent().map(std::path::Path::to_path_buf)) else {
-            self.set_status("Detect failed: %APPDATA% is not set");
+            self.set_status("Support report failed: %APPDATA% is not set");
             return;
         };
-        let _ = std::fs::create_dir_all(&dir);
+        let product = firmware_ids().0;
         let safe: String =
             product.chars().map(|c| if c.is_ascii_alphanumeric() || c == '-' { c } else { '_' }).collect();
-        let path = dir.join(if safe.is_empty() { "detect.txt".into() } else { format!("detect-{safe}.txt") });
-        match std::fs::write(&path, &text) {
+        let path = dir.join(if safe.is_empty() { "support.txt".into() } else { format!("support-{safe}.txt") });
+        // With the user's own rights, like everything in this folder.
+        let write = || {
+            std::fs::create_dir_all(&dir)?;
+            std::fs::write(&path, &text)
+        };
+        match crate::system::as_plain_user(write) {
             Ok(()) => {
                 reveal_in_explorer(&path);
-                let msg = format!("Detect report written: {}", path.display());
-                self.notify_if_hidden(&msg);
-                self.set_status(&msg);
+                let msg = "Support report saved: send the selected file to the developer";
+                self.notify_if_hidden(msg);
+                self.set_status(msg);
             }
-            Err(e) => self.set_status(&format!("Detect failed: {e}")),
+            Err(e) => self.set_status(&format!("Support report failed: {e}")),
         }
     }
 
@@ -1254,7 +1650,9 @@ impl App {
             return;
         }
         if let Some((g, m)) = fan_radio(id).filter(|_| code == BN_CLICKED_) {
-            if self.ctl.effective_fan_mode(g) != m {
+            if self.ctl.effective_fan_mode(g) != m
+                || (self.ctl.guard != FanGuard::Off && self.ctl.settings.fan_mode[g.index()] != m)
+            {
                 let r = self.ctl.set_fan_mode(g, m);
                 self.done(r, &format!("{} fans: {}", g.label(), m.as_str()));
             }
@@ -1262,7 +1660,10 @@ impl App {
         }
         if let Some(z) = row_index(id, ID_ZONE, KB_ZONES).filter(|_| code == BN_CLICKED_) {
             if let Some(c) = self.pick_color(self.ctl.settings.zones[z]) {
-                let r = self.ctl.set_zone_color(z, c);
+                let r = match zoned_light(&self.lights) {
+                    Some((i, zones)) => self.set_light_zone(i, zones, z, c),
+                    None => self.ctl.set_zone_color(z, c),
+                };
                 self.done(r, &format!("Zone {}: {}", z + 1, c.to_hex()));
             }
             return;
@@ -1290,7 +1691,10 @@ impl App {
             }
             ID_WIN_KEY if code == BN_CLICKED_ => {
                 let on = self.is_checked(ID_WIN_KEY);
-                let r = self.ctl.set_win_key(on);
+                let r = match self.key_options.as_mut().filter(|k| k.win_lock.is_some()) {
+                    Some(k) => self.ctl.require_experimental("The Win key lock").and_then(|()| k.set_win_lock(!on)),
+                    None => self.ctl.set_win_key(on),
+                };
                 self.done(r, if on { "Win key on" } else { "Win key locked (Windows and Menu keys off)" });
             }
             ID_DETECT if code == BN_CLICKED_ => self.detect_features(),
@@ -1313,8 +1717,14 @@ impl App {
             }
             ID_KB_TIMEOUT if code == CBN_SELCHANGE_ => {
                 let sel = self.combo_sel(ID_KB_TIMEOUT);
-                if let Some(&secs) = usize::try_from(sel).ok().and_then(|i| KB_TIMEOUTS.get(i)) {
-                    let r = self.ctl.set_kb_timeout(secs);
+                if let Some(&secs) = usize::try_from(sel).ok().and_then(|i| self.timeouts().get(i)) {
+                    let r = match self.key_options.as_mut().filter(|k| k.timeout_30s.is_some()) {
+                        Some(k) => self
+                            .ctl
+                            .require_experimental("The backlight timeout")
+                            .and_then(|()| k.set_timeout_30s(secs != 0)),
+                        None => self.ctl.set_kb_timeout(secs),
+                    };
                     let msg = if secs == 0 {
                         "Keyboard backlight stays on".to_string()
                     } else {
@@ -1327,17 +1737,11 @@ impl App {
                 let mut kb = self.ctl.settings.kb;
                 let effect = self.combo_sel(ID_KB_EFFECT);
                 let direction = self.combo_sel(ID_KB_DIR);
-                kb.effect = u8::try_from(effect).ok().and_then(KbEffect::from_u8).unwrap_or(kb.effect);
-                kb.direction = if direction == 1 { Direction::LeftToRight } else { Direction::RightToLeft };
+                let effects = self.ctl.caps.effects();
+                kb.effect = usize::try_from(effect).ok().and_then(|i| effects.get(i)).copied().unwrap_or(kb.effect);
+                kb.direction = if direction == 1 { Direction::RightToLeft } else { Direction::LeftToRight };
                 let r = self.ctl.set_kb(kb);
-                self.done(r, &format!("Keyboard: {}", kb.effect.label()));
-            }
-            ID_KB_COLOR if code == BN_CLICKED_ => {
-                if let Some(c) = self.pick_color(self.ctl.settings.kb.color) {
-                    let kb = KbBacklight { color: c, ..self.ctl.settings.kb };
-                    let r = self.ctl.set_kb(kb);
-                    self.done(r, &format!("Effect color: {}", c.to_hex()));
-                }
+                self.done(r, &format!("Keyboard: {}", kb.effect.label(self.ctl.caps.kb_layout)));
             }
             _ => self.on_newer_feature_command(id, code),
         }
@@ -1362,6 +1766,13 @@ impl App {
                     if on { "Battery charge limit on: charging stops at 80%" } else { "Battery charge limit off" },
                 );
             }
+            ID_KB_COLOR if code == BN_CLICKED_ => {
+                if let Some(c) = self.pick_color(self.ctl.settings.kb.color) {
+                    let kb = KbBacklight { color: c, ..self.ctl.settings.kb };
+                    let r = self.ctl.set_kb(kb);
+                    self.done(r, &format!("Effect color: {}", c.to_hex()));
+                }
+            }
             ID_LOGO_EFFECT if code == CBN_SELCHANGE_ => {
                 let sel = usize::try_from(self.combo_sel(ID_LOGO_EFFECT)).ok();
                 if let Some(&effect) = sel.and_then(|i| LogoEffect::ALL.get(i)) {
@@ -1375,14 +1786,73 @@ impl App {
                     self.done(r, &format!("Logo color: {}", c.to_hex()));
                 }
             }
+            ID_LIGHT_BAR_EFFECT if code == CBN_SELCHANGE_ => {
+                let sel = usize::try_from(self.combo_sel(ID_LIGHT_BAR_EFFECT)).ok();
+                let offered = LightBarEffect::offered(&self.ctl.caps.light_bars);
+                if let Some(&effect) = sel.and_then(|i| offered.get(i)) {
+                    let r = self.ctl.set_light_bar(effect, self.ctl.settings.light_bar_color);
+                    self.done(r, &format!("Light bar: {}", effect.label()));
+                }
+            }
+            ID_LIGHT_BAR_COLOR if code == BN_CLICKED_ => {
+                if let Some(c) = self.pick_color(self.ctl.settings.light_bar_color) {
+                    // A colour choice shows itself: effects without a colour switch to Static.
+                    let effect = match self.ctl.settings.light_bar_effect {
+                        e if e.takes_color() => e,
+                        _ => LightBarEffect::Static,
+                    };
+                    let r = self.ctl.set_light_bar(effect, c);
+                    self.done(r, &format!("Light bar color: {}", c.to_hex()));
+                }
+            }
+            ID_LIGHT_DIR if code == CBN_SELCHANGE_ => {
+                let left = self.combo_sel(ID_LIGHT_DIR) == 0;
+                if left != self.ctl.settings.light_left {
+                    self.ctl.settings.light_left = left;
+                    self.on_look_changed("direction");
+                }
+            }
+            ID_DUST_DEFENDER if code == BN_CLICKED_ => {
+                let r = self.ctl.start_dust_defender();
+                let busy = matches!(r, Err(Error::Hw(_, FirmwareError::Status(DUST_DEFENDER_BUSY))));
+                let msg = "Dust Defender started: the fans blow dust out and stop by themselves";
+                if busy {
+                    self.set_status("Dust Defender can't start now: the firmware is busy");
+                } else {
+                    self.done(r, msg);
+                }
+                self.refresh_sensors();
+            }
             ID_EXPERIMENTAL if code == BN_CLICKED_ => {
-                self.ctl.settings.experimental = self.is_checked(ID_EXPERIMENTAL);
+                let r = self.ctl.set_experimental(self.is_checked(ID_EXPERIMENTAL));
                 let msg = if self.ctl.settings.experimental {
                     "Experimental features on: they follow Acer's own code but were never tested on this model"
                 } else {
                     "Experimental features off"
                 };
-                self.done(Ok(()), msg);
+                self.done(r, msg);
+            }
+            _ => self.on_other_command(id, code),
+        }
+    }
+
+    /// `WM_COMMAND` from Fn lock, the charge window and the Lighting rows.
+    unsafe fn on_other_command(&mut self, id: i32, code: u32) {
+        match id {
+            ID_FN_LOCK if code == BN_CLICKED_ => {
+                let on = self.is_checked(ID_FN_LOCK);
+                let r = self.ctl.set_fn_lock(on);
+                self.done(r, if on { "Fn lock on: F1-F12 first" } else { "Fn lock off: media keys first" });
+            }
+            ID_CHARGE_WINDOW if code == CBN_SELCHANGE_ => {
+                let sel = usize::try_from(self.combo_sel(ID_CHARGE_WINDOW)).unwrap_or(0);
+                let limits = sel.checked_sub(1).and_then(|i| CHARGE_WINDOWS.get(i)).copied();
+                let r = self.ctl.set_charge_window(limits);
+                let msg = match limits {
+                    Some((upper, lower)) => format!("Charging stops at {upper}% and starts again at {lower}%"),
+                    None => "Charge window off".into(),
+                };
+                self.done(r, &msg);
             }
             _ => {
                 if let Some((i, ctl)) = light_ctl(id) {
@@ -1397,9 +1867,19 @@ impl App {
     unsafe fn on_light(&mut self, i: usize, ctl: LightCtl, code: u32) {
         let Some(light) = self.lights.get(i).cloned() else { return };
         let apply = |app: &mut App, index: usize, color: Rgb| {
-            let r = app.ctl.require_experimental("HID lighting").and_then(|()| light.apply(index, color));
+            let look = app.look();
+            let r = app.ctl.require_experimental("HID lighting").and_then(|()| light.apply(index, color, look));
             if r.is_ok() {
                 app.light_state[i] = (Some(index), color);
+                let value = light.effect_values().get(index).copied().unwrap_or_default();
+                app.ctl.settings.remember_light(LightChoice { key: light.key(), effect: value, color });
+                // This replaced the keys' or zones' own colours.
+                if light.keys().is_some() {
+                    app.ctl.settings.restore_per_key = false;
+                }
+                if light.color_zones() > 0 {
+                    app.ctl.settings.restore_light_zones = false;
+                }
             }
             let effect = light.effects().get(index).copied().unwrap_or_default();
             app.done(r, &format!("{}: {effect} {}", light.name(), color.to_hex()));
@@ -1420,6 +1900,30 @@ impl App {
         }
     }
 
+    /// Brightness, speed and direction of the HID lights, from the settings.
+    fn look(&self) -> hid::Look {
+        let s = &self.ctl.settings;
+        hid::Look { brightness: s.light_brightness, speed: s.light_speed, left: s.light_left }
+    }
+
+    /// A change of the shared brightness, speed or direction: kept in the settings and applied
+    /// again to every light set in this app.
+    unsafe fn on_look_changed(&mut self, what: &str) {
+        let r = self.ctl.require_experimental("HID lighting").and_then(|()| self.restore_lights());
+        self.done(r, &format!("Lighting {what} changed"));
+    }
+
+    /// Colour `c` for zone `z` of light `i`, a HID keyboard with `zones` zones.
+    fn set_light_zone(&mut self, i: usize, zones: usize, z: usize, c: Rgb) -> Result<(), Error> {
+        self.ctl.require_experimental("HID lighting")?;
+        let mut colors = self.ctl.settings.zones;
+        colors[z] = c;
+        self.lights[i].apply_zones(&colors[..zones], self.look())?;
+        self.ctl.settings.zones = colors;
+        self.ctl.settings.restore_light_zones = true;
+        Ok(())
+    }
+
     /// Open the per-key window for light `i` (a keyboard with Acer's LED table), or bring it to
     /// the front if it is open.
     unsafe fn open_per_key(&mut self, i: usize) {
@@ -1429,10 +1933,8 @@ impl App {
         }
         let Some(keys) = self.lights.get(i).and_then(hid::Light::keys) else { return };
         let leds = hid::keyboard::LEDS;
-        if self.ctl.settings.per_key.len() < leds {
-            let fill = self.light_state[i].1;
-            self.ctl.settings.per_key.resize(leds, fill);
-        }
+        self.per_key_colors.clone_from(&self.ctl.settings.per_key);
+        self.per_key_colors.resize(leds, self.light_state[i].1);
         let style = WS_OVERLAPPED | WS_CAPTION | WS_SYSMENU;
         let (grid_w, _) = key_pos(leds - 1);
         let bottom = 8 + 6 * (KEY_H + KEY_GAP) + 4;
@@ -1487,24 +1989,29 @@ impl App {
         };
         match id {
             ID_FILL => {
-                let first = self.ctl.settings.per_key.first().copied().unwrap_or(Rgb::ACER_CYAN);
+                let first = self.per_key_colors.first().copied().unwrap_or(Rgb::ACER_CYAN);
                 if let Some(c) = self.pick_color(first) {
-                    self.ctl.settings.per_key = vec![c; leds];
+                    self.per_key_colors = vec![c; leds];
                     (0..leds).for_each(|led| repaint(self, led));
                 }
             }
             ID_APPLY => {
                 let Some(light) = self.lights.get(self.per_key_light).cloned() else { return };
+                let look = self.look();
                 let r = self
                     .ctl
                     .require_experimental("HID lighting")
-                    .and_then(|()| light.apply_keys(&self.ctl.settings.per_key));
+                    .and_then(|()| light.apply_keys(&self.per_key_colors, look));
+                if r.is_ok() {
+                    self.ctl.settings.per_key.clone_from(&self.per_key_colors);
+                    self.ctl.settings.restore_per_key = true;
+                }
                 self.done(r, &format!("{}: per-key colours applied", light.name()));
             }
             _ => {
                 if let Some(led) = row_index(id, ID_KEY, leds) {
-                    if let Some(c) = self.pick_color(self.ctl.settings.per_key[led]) {
-                        self.ctl.settings.per_key[led] = c;
+                    if let Some(c) = self.pick_color(self.per_key_colors[led]) {
+                        self.per_key_colors[led] = c;
                         repaint(self, led);
                     }
                 }
@@ -1523,7 +2030,7 @@ impl App {
         // The percentage label follows the slider live, also while dragging.
         if id == ID_FAN_TRACK || id == ID_FAN_TRACK_GPU {
             let base = id - ID_FAN_TRACK;
-            let _ = SetWindowTextW(item(self.hwnd, ID_FAN_PCT + base), &wide(&format!("{pos}%")));
+            let _ = SetWindowTextW(item(self.hwnd, ID_FAN_PCT + base), &wide(&fan_pct_text(&self.ctl.caps, pos)));
         }
         // Apply when the drag ends (or on keyboard/wheel steps), not on every pixel.
         if code == TB_THUMBTRACK_ {
@@ -1534,7 +2041,26 @@ impl App {
                 let g = if id == ID_FAN_TRACK { FanGroup::Cpu } else { FanGroup::Gpu };
                 if self.ctl.settings.fan_pct[g.index()] != pos {
                     let r = self.ctl.set_fan_pct(g, pos);
-                    self.done(r, &format!("Fan speed: {pos}%"));
+                    self.done(r, &format!("Fan speed: {}", fan_pct_text(&self.ctl.caps, pos)));
+                }
+            }
+            ID_LIGHT_BRIGHT | ID_LIGHT_SPEED => {
+                let s = &mut self.ctl.settings;
+                let (slot, value, what) = if id == ID_LIGHT_BRIGHT {
+                    (&mut s.light_brightness, pos.min(100), "brightness")
+                } else {
+                    (&mut s.light_speed, pos.clamp(1, 9), "speed")
+                };
+                if *slot != value {
+                    *slot = value;
+                    self.on_look_changed(what);
+                }
+            }
+            ID_KB_BRIGHT if self.ctl.caps.kb_plain_brightness => {
+                let level = pos.min(KB_MAX_BRIGHTNESS / KB_BRIGHTNESS_STEP) * KB_BRIGHTNESS_STEP;
+                if self.ctl.kb_plain_brightness != Some(level) {
+                    let r = self.ctl.set_kb_plain_brightness(level);
+                    self.done(r, &format!("Keyboard brightness: {level}%"));
                 }
             }
             ID_KB_BRIGHT | ID_KB_SPEED => {
@@ -1564,6 +2090,8 @@ impl App {
             self.ctl.settings.zones[z]
         } else if id == ID_LOGO_COLOR {
             self.ctl.settings.logo_color
+        } else if id == ID_LIGHT_BAR_COLOR {
+            self.ctl.settings.light_bar_color
         } else if let Some((i, LightCtl::Color)) = light_ctl(id) {
             self.light_state.get(i).map_or(Rgb::ACER_CYAN, |s| s.1)
         } else {
@@ -1575,6 +2103,7 @@ impl App {
     /// `WM_POWERBROADCAST`: AC/battery change (`resumed` = false) or resume from sleep.
     unsafe fn on_power(&mut self, resumed: bool) {
         let (ac, pct) = power_status();
+        crate::log::line(&format!("power: AC {ac}, battery {pct:?}%{}", if resumed { ", resumed" } else { "" }));
         match self.ctl.on_power(ac, pct) {
             Ok(Some(note)) => {
                 self.set_status(note);
@@ -1583,10 +2112,21 @@ impl App {
             Ok(None) => {}
             Err(e) => self.set_status(&e.to_string()),
         }
+        SetTimer(Some(self.hwnd), TIMER_POWER, POWER_SETTLE_MS, None);
+        self.warn_past_limit(ac, pct);
         // The firmware may reset fans/lighting across sleep; put the user's settings back.
         // Settings the firmware owns are read instead.
         if resumed {
+            if let Some(ec) = &self.ctl.ec_hid {
+                if let Err(e) = ec.reopen() {
+                    crate::log::line(&format!("EC HID after sleep: {e}"));
+                }
+            }
             self.ctl.refresh_firmware_state();
+            self.mode_shown = None;
+            if self.key_options.is_some() {
+                self.key_options = hid::key_options::detect().or(self.key_options.take());
+            }
         }
         if resumed && self.has_saved_settings {
             if self.ctl.sync_firmware_owned() {
@@ -1600,6 +2140,13 @@ impl App {
                     self.set_status(&format!("Eco after sleep: {e}"));
                 }
             }
+            if let Err(e) = self.restore_lights() {
+                self.set_status(&format!("Lighting after sleep: {e}"));
+            }
+            // Not needless: each time the fan mode is sent, the PT515-51's fans start over.
+            if self.ctl.caps.op_transport.is_some() || !self.lights.is_empty() {
+                SetTimer(Some(self.hwnd), TIMER_RESUME, RESUME_AGAIN_MS, None);
+            }
         }
         if resumed {
             self.watch_turbo_button();
@@ -1607,23 +2154,72 @@ impl App {
         self.sync();
     }
 
+    /// `TIMER_POWER`: the power source has settled; the operating mode follows it.
+    unsafe fn on_power_settled(&mut self) {
+        let _ = KillTimer(Some(self.hwnd), TIMER_POWER);
+        // What the adapter allows may have changed since the event.
+        let (ac, pct) = power_status();
+        match self.ctl.on_power(ac, pct) {
+            Ok(Some(note)) => {
+                self.set_status(note);
+                self.sync();
+            }
+            Ok(None) => {}
+            Err(e) => self.set_status(&e.to_string()),
+        }
+        match self.ctl.follow_power_source() {
+            Ok(Some(mode)) => {
+                self.set_status(&format!("Firmware mode: {} (power source changed)", mode.label()));
+                self.sync();
+            }
+            Ok(None) => {}
+            Err(e) => self.set_status(&format!("Firmware mode: {e}")),
+        }
+    }
+
+    /// `TIMER_RESUME`: a while after sleep, once more what `on_power` restored.
+    unsafe fn on_resume_again(&mut self) {
+        let _ = KillTimer(Some(self.hwnd), TIMER_RESUME);
+        let r = self.ctl.restore().and(self.restore_lights());
+        if let Err(e) = r {
+            self.set_status(&format!("Restore after sleep failed: {e}"));
+        }
+        self.sync();
+    }
+
+    /// Some firmware reports the charge limit as on and charges past it: say so, once each time.
+    unsafe fn warn_past_limit(&mut self, ac: bool, pct: Option<u8>) {
+        let window = self.ctl.ec_charge.is_some_and(|w| w.on);
+        let past = ac && self.ctl.battery_limit_on && !window && pct.is_some_and(|p| p > 81) && battery_charging();
+        if past && !self.limit_warned {
+            self.set_status("The charge limit is on, but the battery is charging above 80%");
+        }
+        self.limit_warned = past;
+    }
+
     /// `WM_APP_HWEVENT`: an `APGeEvent` from the event thread.
     unsafe fn on_hw_event(&mut self, detail0: u8, detail1: u8) {
+        crate::log::line(&format!("firmware event {detail0}/{detail1}"));
         match decode_event(&[detail0, detail1]) {
             // On laptops with operating modes the firmware leaves the mode key to the app.
-            Some(HwEvent::TurboKey | HwEvent::ModeKey) if self.ctl.caps.op_transport.is_some() => {
-                let r = self.ctl.mode_key(power_status().0);
-                let msg = match &r {
-                    Ok(m) => format!("Firmware mode: {} (mode key)", m.label()),
-                    Err(e) => e.to_string(),
-                };
-                self.notify_if_hidden(&msg);
-                self.done(r.map(drop), &msg);
+            Some(HwEvent::TurboKey) if self.ctl.caps.has_mode_key() => self.on_mode_key(),
+            Some(HwEvent::ModeKey) => self.on_mode_key(),
+            Some(HwEvent::TurboKey) if self.ctl.settings.turbo_button => self.on_turbo_button(true),
+            Some(HwEvent::PowerChanged) => self.on_power(false),
+            Some(HwEvent::BatteryChanged) => {
+                if let Err(e) = self.ctl.follow_firmware_state() {
+                    self.set_status(&e.to_string());
+                }
+                match detail1 {
+                    0 => self.set_status("Battery calibration stopped"),
+                    1 => self.set_status("Battery calibration finished"),
+                    _ => {}
+                }
+                self.sync();
             }
-            Some(HwEvent::TurboKey) if self.ctl.settings.turbo_button => self.on_turbo_button(),
             Some(HwEvent::Other(a, b)) => self.set_status(&format!("Hotkey event {a}/{b} (not handled)")),
             // TurboKey here: the user turned "Watch Turbo button" off.
-            Some(HwEvent::TurboKey | HwEvent::ModeKey | HwEvent::KbBacklightChanged) | None => {}
+            Some(HwEvent::TurboKey | HwEvent::Handled) | None => {}
         }
     }
 }
@@ -1703,6 +2299,18 @@ impl App {
         }
     }
 
+    /// `WM_TIMER`.
+    unsafe fn on_timer(&mut self, timer: usize) {
+        match timer {
+            TIMER_SENSORS => self.refresh_sensors(),
+            TIMER_CURVE => self.on_curve_timer(),
+            TIMER_TURBO_BUTTON => self.on_turbo_button(false),
+            TIMER_POWER => self.on_power_settled(),
+            TIMER_RESUME => self.on_resume_again(),
+            _ => {}
+        }
+    }
+
     /// `WM_SIZE`: stop polling the sensors while minimized, resume when restored.
     unsafe fn on_size(&mut self, kind: usize) {
         if kind == SIZE_MINIMIZED as usize {
@@ -1719,7 +2327,7 @@ impl App {
         let echo_window = std::time::Duration::from_millis(TOGGLE_ECHO_MS);
         let dup = self.predator_key_pressed_at.is_some_and(|t| t.elapsed() < echo_window);
         let since = self.predator_key_pressed_at.map(|t| t.elapsed().as_millis());
-        self.debug_log(&format!("WM_APP_TOGGLE (launcher): ms since last raw press={since:?} duplicate={dup}"));
+        crate::log::debug(&format!("WM_APP_TOGGLE (launcher): ms since last raw press={since:?} duplicate={dup}"));
         if !dup {
             self.toggle_window_from_button();
         }
@@ -1728,8 +2336,9 @@ impl App {
     /// The window is closing for good (Exit): remove the tray icon and timers, and leave no fan
     /// curve unguarded (fans back to Auto, Eco's limits removed).
     unsafe fn on_destroy(&mut self) {
+        crate::log::line("exit");
         self.tray(NIM_DELETE, None);
-        for timer in [TIMER_SENSORS, TIMER_TURBO_BUTTON, TIMER_CURVE] {
+        for timer in [TIMER_SENSORS, TIMER_TURBO_BUTTON, TIMER_CURVE, TIMER_POWER, TIMER_RESUME] {
             let _ = KillTimer(Some(self.hwnd), timer);
         }
         let _ = self.ctl.set_turbo_events(false);
@@ -1764,16 +2373,8 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
             a.draw_swatch(&*(lp.0 as *const DRAWITEMSTRUCT));
             LRESULT(1)
         }
-        WM_TIMER if wp.0 == TIMER_SENSORS => {
-            a.refresh_sensors();
-            LRESULT(0)
-        }
-        WM_TIMER if wp.0 == TIMER_CURVE => {
-            a.on_curve_timer();
-            LRESULT(0)
-        }
-        WM_TIMER if wp.0 == TIMER_TURBO_BUTTON => {
-            a.on_turbo_button();
+        WM_TIMER => {
+            a.on_timer(wp.0);
             LRESULT(0)
         }
         WM_SIZE => {
@@ -1793,7 +2394,7 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
             LRESULT(0)
         }
         WM_APP_SHOW => {
-            a.debug_log("WM_APP_SHOW (second instance)");
+            crate::log::debug("WM_APP_SHOW (second instance)");
             a.show();
             LRESULT(0)
         }
@@ -1805,12 +2406,18 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
         // too). When our window is in front it also arrives as an app command: swallow it so it
         // neither toggles twice nor makes Explorer start another instance.
         WM_APPCOMMAND if u32::from(hiword(lp.0.cast_unsigned()) & 0x0FFF) == APPCOMMAND_LAUNCH_APP1_ => {
-            a.debug_log("WM_APPCOMMAND launch-app1 (swallowed)");
+            crate::log::debug("WM_APPCOMMAND launch-app1 (swallowed)");
             LRESULT(1)
         }
         WM_INPUT => {
             a.on_raw_input(lp);
             DefWindowProcW(hwnd, msg, wp, lp)
+        }
+        WM_APP_HWEVENT if wp.0 == CHECK_TURBO_FLAG => {
+            if a.ctl.settings.turbo_button {
+                a.on_turbo_button(false);
+            }
+            LRESULT(0)
         }
         WM_APP_HWEVENT => {
             // `spawn_event_thread` posts the two detail bytes.
@@ -1861,7 +2468,7 @@ unsafe extern "system" fn per_key_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPA
         WM_DRAWITEM => {
             let dis = &*(lp.0 as *const DRAWITEMSTRUCT);
             let led = i32::try_from(dis.CtlID).ok().and_then(|id| row_index(id, ID_KEY, hid::keyboard::LEDS));
-            let color = led.and_then(|l| a.ctl.settings.per_key.get(l)).copied().unwrap_or(Rgb::new(0, 0, 0));
+            let color = led.and_then(|l| a.per_key_colors.get(l)).copied().unwrap_or(Rgb::new(0, 0, 0));
             paint_swatch(dis, color);
             LRESULT(1)
         }
@@ -1903,7 +2510,7 @@ fn spawn_event_thread(hwnd: HWND) {
         loop {
             if let Ok(events) = EventStream::open() {
                 // A press before this subscription gave no event: check the Turbo flag once.
-                let _ = PostMessageW(Some(hwnd), WM_APP_HWEVENT, WPARAM(7), LPARAM(4));
+                let _ = PostMessageW(Some(hwnd), WM_APP_HWEVENT, WPARAM(CHECK_TURBO_FLAG), LPARAM(0));
                 while let Ok(detail) = events.next() {
                     if detail.len() >= 2 {
                         let (wp, lp) = (WPARAM(usize::from(detail[0])), LPARAM(isize::from(detail[1])));
@@ -1937,15 +2544,21 @@ unsafe fn signal_running_instance(mode: StartMode) {
 
 /// Build the controller and put the saved settings back on the hardware. Returns it, whether a
 /// settings file existed, and the start-up status line.
-fn start_controller(wmi: Wmi) -> (Controller<Wmi>, bool, String) {
-    let caps = Capabilities::detect(&wmi);
+fn start_controller(wmi: Wmi, product: &str, lights: &[hid::Light]) -> (Controller<Wmi>, bool, String) {
+    // 2025+ models: the EC HID interface (read-only probe).
+    let ec_hid = hid::ec_hid::detect();
+    let mut caps = Capabilities::detect(&wmi, models::find(product, ec_hid.is_some()));
+    hide_wmi_twins(&mut caps, lights);
     let saved = settings::load();
     let has_saved_settings = saved.is_some();
     let mut ctl = Controller::new(wmi, caps, settings::Settings::default());
+    if let Some(ec) = ec_hid {
+        ctl.attach_ec_hid(ec);
+    }
     ctl.read_power = Some(power_status);
     ctl.limiter = Box::new(WindowsEcoLimiter);
     let (ac, pct) = power_status();
-    ctl.power.update(ac, pct);
+    ctl.read_power_source(ac, pct);
     ctl.settings = match saved {
         Some(mut s) => {
             // Saved Turbo does not come back on battery.
@@ -1974,6 +2587,9 @@ fn start_controller(wmi: Wmi) -> (Controller<Wmi>, bool, String) {
 
     let status = match restore_err {
         Some(e) => format!("Could not restore settings: {e}"),
+        None if ctl.caps.kb_zones_off && !ctl.settings.experimental => {
+            "The keyboard's colour zones are off: turn on Experimental features and choose a colour".into()
+        }
         None if has_saved_settings => "Settings restored".into(),
         None => "Ready".into(),
     };
@@ -1982,6 +2598,18 @@ fn start_controller(wmi: Wmi) -> (Controller<Wmi>, bool, String) {
         None => status,
     };
     (ctl, has_saved_settings, status)
+}
+
+/// Effect (combo index) and colour saved for each light.
+fn saved_light_state(lights: &[hid::Light], settings: &settings::Settings) -> Vec<(Option<usize>, Rgb)> {
+    lights
+        .iter()
+        .map(|light| {
+            let saved = settings.lights.iter().find(|l| l.key == light.key());
+            let effect = saved.and_then(|l| light.effect_values().iter().position(|v| *v == l.effect));
+            (effect, saved.map_or(Rgb::ACER_CYAN, |l| l.color))
+        })
+        .collect()
 }
 
 /// How the app was started (see main.rs for the command line).
@@ -2067,6 +2695,13 @@ pub fn run(mode: StartMode) -> i32 {
             return 0;
         }
         settings::migrate_old_folder();
+        crate::log::init();
+        let (product, bios) = firmware_ids();
+        crate::log::line(&format!(
+            "Rusty Predator {} start; {product}, BIOS {bios}, {}",
+            env!("CARGO_PKG_VERSION"),
+            crate::system::windows_version()
+        ));
 
         let wmi = match Wmi::connect() {
             Ok(w) => w,
@@ -2079,7 +2714,9 @@ pub fn run(mode: StartMode) -> i32 {
             dwSize: size_u32::<INITCOMMONCONTROLSEX>(),
             dwICC: ICC_BAR_CLASSES | ICC_STANDARD_CLASSES,
         });
-        let (ctl, has_saved_settings, startup_status) = start_controller(wmi);
+        // Read-only: lists HID collections and asks KYD100 devices for their lights.
+        let lights: Vec<hid::Light> = hid::detect(&product).into_iter().take(MAX_LIGHTS).collect();
+        let (ctl, has_saved_settings, startup_status) = start_controller(wmi, &product, &lights);
         let icon = make_icon(32);
         let icon_small = make_icon(16);
         let Some((hwnd, scale)) = create_main_window(icon, icon_small) else {
@@ -2087,10 +2724,16 @@ pub fn run(mode: StartMode) -> i32 {
             return 1;
         };
         let font = message_font();
-        // Read-only: lists HID collections and asks KYD100 devices for their lights.
-        let lights: Vec<hid::Light> = hid::detect().into_iter().take(MAX_LIGHTS).collect();
+        let key_options = hid::key_options::detect();
+        crate::log::line(&format!(
+            "detected: {}HID lights {:?}; EC HID {:?}",
+            status_report::capability_lines(&ctl.caps),
+            lights.iter().map(hid::Light::name).collect::<Vec<_>>(),
+            ctl.ec_hid.as_ref().map(|e| (e.version, e.modes.clone()))
+        ));
         register_per_key_class();
 
+        let light_state = saved_light_state(&lights, &ctl.settings);
         let app = Box::into_raw(Box::new(App {
             ctl,
             hwnd,
@@ -2105,38 +2748,34 @@ pub fn run(mode: StartMode) -> i32 {
             sensor_text: vec![String::new(); Sensor::ALL.len()],
             predator_key_held: false,
             predator_key_pressed_at: None,
-            debug: open_debug_log(),
             gpu_mode_running: running_gpu_mode(&display_adapter_ids()),
             gpu_mode_next: None,
-            lights: lights.clone(),
-            light_state: vec![(None, Rgb::ACER_CYAN); lights.len()],
+            gpu_mode_changed: false,
+            mode_key_at: None,
+            mode_shown: None,
+            limit_warned: false,
+            key_options,
+            lights,
+            light_state,
             per_key: HWND::default(),
             per_key_light: 0,
+            per_key_colors: Vec::new(),
         }));
         let a = &mut *app;
-        // Not the firmware's value: it reads Discrete after every start on the PT515-51.
-        if a.ctl.caps.gpu_mode {
-            let pending = pending_gpu_mode();
-            // Firmware in Automatic reports it (misc 2 = 3); the running mode can't tell.
-            a.gpu_mode_next = Some(if a.ctl.caps.gpu_auto && pending.is_none() {
-                GpuMode::Auto
-            } else {
-                next_gpu_mode(a.gpu_mode_running, pending)
-            });
-        }
+        a.read_gpu_mode();
         a.build();
         a.sync();
         a.set_status(&startup_status);
+        if a.has_saved_settings {
+            if let Err(e) = a.restore_lights() {
+                a.set_status(&format!("Could not restore the lighting: {e}"));
+            }
+        }
         SetWindowLongPtrW(hwnd, GWLP_USERDATA, app as isize);
         a.tray(NIM_ADD, None);
         spawn_event_thread(hwnd);
         a.watch_turbo_button();
-        // Keyboard raw input (also when in the background) for the PredatorSense button.
-        // HID usage page 1 (generic desktop), usage 6 (keyboard).
-        let kbd = RAWINPUTDEVICE { usUsagePage: 0x01, usUsage: 0x06, dwFlags: RIDEV_INPUTSINK, hwndTarget: hwnd };
-        if RegisterRawInputDevices(&[kbd], size_u32::<RAWINPUTDEVICE>()).is_err() {
-            a.set_status("PredatorSense button unavailable (raw input registration failed)");
-        }
+        a.register_keys();
         if mode == StartMode::Hidden {
             a.hide();
         } else {
@@ -2192,10 +2831,42 @@ mod tests {
             ID_LOGO_EFFECT,
             ID_LOGO_COLOR,
             ID_EXPERIMENTAL,
+            ID_LIGHT_BAR_EFFECT,
+            ID_LIGHT_BAR_COLOR,
+            ID_DUST_DEFENDER,
+            ID_DUST_STATUS,
+            ID_ADAPTIVE,
+            ID_EC_INFO,
+            ID_EC_CHARGE,
+            ID_LIGHT_BRIGHT,
+            ID_LIGHT_SPEED,
+            ID_LIGHT_DIR,
+            ID_MODEL,
         ]);
         ids.extend((0..KB_ZONES).map(|z| row_id(ID_ZONE, z)));
         ids.extend((0..Sensor::ALL.len()).map(|i| row_id(ID_SENSOR, i)));
         ids
+    }
+
+    #[test]
+    fn ec_hid_lines() {
+        let p = OcProfile { core_mhz: 150, memory_mhz: 200, whisper: true, ..OcProfile::default() };
+        assert_eq!(ec_oc_text(Some(p)), "GPU +150/+200 MHz; Whisper Mode");
+        let limits = OcProfile { cpu_pl1_w: Some(80), cpu_pl2_w: Some(150), gpu_max_w: Some(115), whisper: false, ..p };
+        assert_eq!(ec_oc_text(Some(limits)), "GPU +150/+200 MHz, 115 W; CPU 80/150 W");
+        assert_eq!(ec_oc_text(None), "GPU overclock of this mode: none");
+        let w = ChargeWindow { on: true, upper: 80, lower: 50 };
+        assert_eq!(ec_charge_text(Some(w)), "Charge window: charging stops at 80%, starts below 50%");
+        assert_eq!(ec_charge_text(Some(ChargeWindow { on: false, ..w })), "Charge window: off");
+    }
+
+    #[test]
+    fn adaptive_charging_line() {
+        let on = AdaptiveCharging { on: true, start: (23, 5), stop: (7, 30) };
+        assert_eq!(adaptive_text(Some(on)), "Adaptive charging: on, learned window 23:05 to 07:30");
+        assert!(adaptive_text(Some(AdaptiveCharging { start: (255, 255), ..on })).contains("learning"));
+        assert_eq!(adaptive_text(Some(AdaptiveCharging { on: false, ..on })), "Adaptive charging: off");
+        assert_eq!(adaptive_text(None), "Adaptive charging: unknown");
     }
 
     #[test]
@@ -2232,7 +2903,7 @@ mod tests {
     #[test]
     fn widest_rows_fit_inside_the_group_box() {
         // Every row at full width (all features present) must end inside the group box.
-        let rows: [&[i32]; 7] = [
+        let rows: [&[i32]; 8] = [
             &[138, 138, 138],
             &[36, 52, 48, 64, 160, 36],
             &[58, 68, 50, 44, 82, 100],
@@ -2240,6 +2911,7 @@ mod tests {
             &[44, 110, 58, 130],
             &[64, 140, 38, 150],
             &[70, 70, 70, 70, 116],
+            &[STATUS_W, DETECT_W],
         ];
         for widths in rows {
             let items: Vec<(i32, bool)> = widths.iter().map(|&w| (w, true)).collect();
@@ -2247,6 +2919,8 @@ mod tests {
             let end = xs.last().unwrap() + widths.last().unwrap();
             assert!(end <= GROUP_X + GROUP_W, "{widths:?} ends at {end}");
         }
+        // The Support report button ends where the rows do.
+        assert_eq!(pack_row(ROW_X, &[(STATUS_W, true), (DETECT_W, true)])[1] + DETECT_W, ROW_END);
     }
 
     #[test]

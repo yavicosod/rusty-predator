@@ -14,10 +14,11 @@ use windows::Win32::Devices::HumanInterfaceDevice::{
     HidD_FreePreparsedData, HidD_GetAttributes, HidD_GetFeature, HidD_GetHidGuid, HidD_GetPreparsedData,
     HidD_SetFeature, HidP_GetCaps, HIDD_ATTRIBUTES, HIDP_CAPS, PHIDP_PREPARSED_DATA,
 };
-use windows::Win32::Foundation::{CloseHandle, GENERIC_READ, GENERIC_WRITE, HANDLE};
+use windows::Win32::Foundation::{CloseHandle, GENERIC_READ, GENERIC_WRITE, HANDLE, WAIT_ABANDONED, WAIT_OBJECT_0};
 use windows::Win32::Storage::FileSystem::{
     CreateFileW, WriteFile, FILE_FLAGS_AND_ATTRIBUTES, FILE_SHARE_READ, FILE_SHARE_WRITE, OPEN_EXISTING,
 };
+use windows::Win32::System::Threading::{CreateMutexW, ReleaseMutex, WaitForSingleObject};
 
 /// `HIDP_STATUS_SUCCESS`.
 const HIDP_SUCCESS: i32 = 0x0011_0000;
@@ -40,6 +41,37 @@ impl Device {
     /// `Error::Os` when Windows refuses to open it.
     pub fn open(path: &str) -> Result<Device> {
         open(path, GENERIC_READ.0 | GENERIC_WRITE.0)
+    }
+}
+
+/// A named mutex, held until dropped. Acer's services hold one around each EC HID exchange.
+pub struct NamedLock(HANDLE);
+
+impl NamedLock {
+    /// Wait up to `timeout_ms` for the mutex `name`; `None` when it can't be created (a `Global\`
+    /// name needs administrator rights) or the wait times out. Callers go on without it, as Acer's
+    /// QA agent does.
+    #[must_use]
+    pub fn acquire(name: &str, timeout_ms: u32) -> Option<NamedLock> {
+        unsafe {
+            let h = CreateMutexW(None, false, &windows::core::HSTRING::from(name)).ok()?;
+            let r = WaitForSingleObject(h, timeout_ms);
+            if r == WAIT_OBJECT_0 || r == WAIT_ABANDONED {
+                Some(NamedLock(h))
+            } else {
+                let _ = CloseHandle(h);
+                None
+            }
+        }
+    }
+}
+
+impl Drop for NamedLock {
+    fn drop(&mut self) {
+        unsafe {
+            let _ = ReleaseMutex(self.0);
+            let _ = CloseHandle(self.0);
+        }
     }
 }
 

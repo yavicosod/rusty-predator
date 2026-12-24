@@ -8,11 +8,31 @@
 
 use crate::fan_curve::FanCurve;
 use crate::protocol::{
-    fan_duty_of, Direction, FanMode, GpuOc, KbBacklight, KbEffect, LogoEffect, Rgb, KB_MAX_BRIGHTNESS, KB_MAX_SPEED,
-    KB_ZONES, USB_CHARGE_FLOORS,
+    fan_duty_of, Direction, FanMode, GpuOc, KbBacklight, KbEffect, LightBarEffect, LogoEffect, OpMode, Rgb,
+    KB_MAX_BRIGHTNESS, KB_MAX_SPEED, KB_ZONES, USB_CHARGE_FLOORS,
 };
 use std::path::{Path, PathBuf};
 use std::{fs, io};
+
+/// The effect and colour chosen for one HID light.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct LightChoice {
+    /// Which light (`hid::Light::key`).
+    pub key: String,
+    /// The effect (`hid::Light::effect_value`), which stays the same when the list of effects changes.
+    pub effect: u8,
+    pub color: Rgb,
+}
+
+impl Settings {
+    /// Remember the effect and colour of one HID light.
+    pub fn remember_light(&mut self, choice: LightChoice) {
+        match self.lights.iter_mut().find(|l| l.key == choice.key) {
+            Some(l) => *l = choice,
+            None => self.lights.push(choice),
+        }
+    }
+}
 
 /// The user's choices. What is actually sent to the firmware is derived from these by the
 /// controller (Turbo forces the fans to Max, battery power forces the GPU to Normal, ...).
@@ -57,6 +77,12 @@ pub struct Settings {
     pub coolboost: bool,
     /// Windows and Menu keys work (false = locked by the firmware, e.g. for gaming). Key `win_key`.
     pub win_key: bool,
+    /// The firmware's operating mode, once chosen in the app or with the mode key; sent again at start
+    /// and after sleep, when the firmware may have changed it. Key `op_mode`.
+    pub op_mode: Option<OpMode>,
+    /// Fn lock (true = F1-F12 first), once chosen in the app: the firmware forgets it at every start.
+    /// Key `fn_lock`.
+    pub fn_lock: Option<bool>,
     /// Boot animation and sound (firmware-owned). Key `boot_animation`.
     pub boot_animation: bool,
     /// Seconds of keyboard idle before the backlight goes off (0 = never). The window offers
@@ -68,13 +94,31 @@ pub struct Settings {
     /// Allow changing features whose write encoding is confirmed by Acer's code and another tool
     /// but untested on real hardware here (`controller::Error::Experimental`). Key `experimental`.
     pub experimental: bool,
-    /// Logo lighting effect and colour, as last set in the app (the firmware can't report them).
-    /// Keys `logo_effect`, `logo_color`.
+    /// Logo lighting effect and colour, as last set in the app, and whether they were (then they are
+    /// restored at start and after sleep). Keys `logo_effect`, `logo_color`, `logo_restore`.
     pub logo_effect: LogoEffect,
     pub logo_color: Rgb,
+    pub restore_logo: bool,
+    /// The same for the EC light bar. Keys `light_bar_effect`, `light_bar_color`,
+    /// `light_bar_restore`.
+    pub light_bar_effect: LightBarEffect,
+    pub light_bar_color: Rgb,
+    pub restore_light_bar: bool,
+    /// The HID lights set in the app, restored like the logo. One key `light:<which>` each, with the
+    /// effect and the colour.
+    pub lights: Vec<LightChoice>,
+    /// The HID keyboard shows `zones` instead of its one colour. Key `light_zones_restore`.
+    pub restore_light_zones: bool,
+    /// HID lights' shared brightness (0-100), speed (1-9) and direction (right to left). Keys
+    /// `light_brightness`, `light_speed`, `light_left`.
+    pub light_brightness: u8,
+    pub light_speed: u8,
+    pub light_left: bool,
     /// Per-key keyboard colours by LED index, as last applied in the per-key window (empty when
     /// never set). Key `per_key`: comma-separated `#RRGGBB`.
     pub per_key: Vec<Rgb>,
+    /// The per-key colours were the last thing applied to that keyboard. Key `per_key_restore`.
+    pub restore_per_key: bool,
 }
 
 impl Default for Settings {
@@ -99,13 +143,25 @@ impl Default for Settings {
             balanced_curve: FanCurve::balanced_default(),
             coolboost: false,
             win_key: true,
+            op_mode: None,
+            fn_lock: None,
             boot_animation: true,
             kb_timeout: 120,
             usb_charge: 0,
             experimental: false,
             logo_effect: LogoEffect::Static,
             logo_color: Rgb::ACER_CYAN,
+            restore_logo: false,
+            light_bar_effect: LightBarEffect::Static,
+            light_bar_color: Rgb::ACER_CYAN,
+            restore_light_bar: false,
+            lights: Vec::new(),
+            restore_light_zones: false,
+            light_brightness: 100,
+            light_speed: 5,
+            light_left: true,
             per_key: Vec::new(),
+            restore_per_key: false,
         }
     }
 }
@@ -183,6 +239,47 @@ fn parse_per_key(v: &str) -> Option<Vec<Rgb>> {
     colors.filter(|c| c.len() <= PER_KEY_MAX)
 }
 
+/// One HID light's choice: `effect,#RRGGBB`.
+fn parse_light(key: &str, v: &str) -> Option<LightChoice> {
+    let (effect, color) = v.split_once(',')?;
+    Some(LightChoice { key: key.into(), effect: num(effect.trim(), 255)?, color: Rgb::parse_hex(color.trim())? })
+}
+
+/// Most HID lights remembered.
+const LIGHTS_MAX: usize = 64;
+
+/// The lighting keys other than the zone keyboard's effect: zone colours, logo, light bar, HID
+/// lights and per-key colours. Unknown keys are ignored.
+fn parse_lighting(s: &mut Settings, k: &str, v: &str) {
+    match k {
+        "logo_effect" => s.logo_effect = num(v, 255).and_then(LogoEffect::from_u8).unwrap_or(s.logo_effect),
+        "logo_color" => s.logo_color = Rgb::parse_hex(v).unwrap_or(s.logo_color),
+        "light_bar_effect" => {
+            s.light_bar_effect = num(v, 255).and_then(LightBarEffect::from_u8).unwrap_or(s.light_bar_effect);
+        }
+        "light_bar_color" => s.light_bar_color = Rgb::parse_hex(v).unwrap_or(s.light_bar_color),
+        "logo_restore" => s.restore_logo = flag(v).unwrap_or(s.restore_logo),
+        "light_bar_restore" => s.restore_light_bar = flag(v).unwrap_or(s.restore_light_bar),
+        "light_zones_restore" => s.restore_light_zones = flag(v).unwrap_or(s.restore_light_zones),
+        "per_key_restore" => s.restore_per_key = flag(v).unwrap_or(s.restore_per_key),
+        "light_brightness" => s.light_brightness = num(v, 100).unwrap_or(s.light_brightness),
+        "light_speed" => s.light_speed = num(v, 9).filter(|&n| n >= 1).unwrap_or(s.light_speed),
+        "light_left" => s.light_left = flag(v).unwrap_or(s.light_left),
+        "per_key" => s.per_key = parse_per_key(v).unwrap_or_else(|| s.per_key.clone()),
+        _ => {
+            if let Some(light) = k.strip_prefix("light:").and_then(|key| parse_light(key, v)) {
+                if s.lights.len() < LIGHTS_MAX && s.lights.iter().all(|l| l.key != light.key) {
+                    s.lights.push(light);
+                }
+            } else if let Some(i) = k.strip_prefix("zone").and_then(|n| n.parse::<usize>().ok()) {
+                if (1..=KB_ZONES).contains(&i) {
+                    s.zones[i - 1] = Rgb::parse_hex(v).unwrap_or(s.zones[i - 1]);
+                }
+            }
+        }
+    }
+}
+
 /// Settings from the file's text; never fails (see the module comment).
 pub fn parse(text: &str) -> Settings {
     let mut s = Settings::default();
@@ -245,10 +342,9 @@ pub fn parse(text: &str) -> Settings {
                 s.usb_charge = num(v, 255).filter(|f| USB_CHARGE_FLOORS.contains(f)).unwrap_or(s.usb_charge);
             }
             "experimental" => s.experimental = flag(v).unwrap_or(s.experimental),
-            "logo_effect" => s.logo_effect = num(v, 255).and_then(LogoEffect::from_u8).unwrap_or(s.logo_effect),
-            "logo_color" => s.logo_color = Rgb::parse_hex(v).unwrap_or(s.logo_color),
-            "per_key" => s.per_key = parse_per_key(v).unwrap_or_else(|| s.per_key.clone()),
             "win_key" => s.win_key = flag(v).unwrap_or(s.win_key),
+            "op_mode" => s.op_mode = OpMode::ALL.into_iter().find(|m| m.label().eq_ignore_ascii_case(v)),
+            "fn_lock" => s.fn_lock = flag(v),
             "kb_timeout" => s.kb_timeout = num(v, 255).unwrap_or(s.kb_timeout),
             // 0 = no GPU cap; otherwise a sane clock range.
             "eco_gpu_mhz" | "quiet_gpu_mhz" => {
@@ -260,20 +356,14 @@ pub fn parse(text: &str) -> Settings {
             "kb_brightness" => s.kb.brightness = num(v, KB_MAX_BRIGHTNESS).unwrap_or(s.kb.brightness),
             "kb_direction" => {
                 s.kb.direction = match v {
-                    "1" => Direction::RightToLeft,
-                    "2" => Direction::LeftToRight,
+                    "1" => Direction::LeftToRight,
+                    "2" => Direction::RightToLeft,
                     _ => s.kb.direction,
                 }
             }
             "kb_color" => s.kb.color = Rgb::parse_hex(v).unwrap_or(s.kb.color),
             "kb_restore" => s.restore_kb_lighting = flag(v).unwrap_or(s.restore_kb_lighting),
-            _ => {
-                if let Some(i) = k.strip_prefix("zone").and_then(|n| n.parse::<usize>().ok()) {
-                    if (1..=KB_ZONES).contains(&i) {
-                        s.zones[i - 1] = Rgb::parse_hex(v).unwrap_or(s.zones[i - 1]);
-                    }
-                }
-            }
+            _ => parse_lighting(&mut s, k, v),
         }
     }
     if !duty_units {
@@ -330,7 +420,25 @@ pub fn serialize(s: &Settings) -> String {
     kv("experimental", u8::from(s.experimental).to_string());
     kv("logo_effect", (s.logo_effect as u8).to_string());
     kv("logo_color", s.logo_color.to_hex());
+    kv("logo_restore", u8::from(s.restore_logo).to_string());
+    kv("light_bar_effect", (s.light_bar_effect as u8).to_string());
+    kv("light_bar_color", s.light_bar_color.to_hex());
+    kv("light_bar_restore", u8::from(s.restore_light_bar).to_string());
+    for l in &s.lights {
+        kv(&format!("light:{}", l.key), format!("{},{}", l.effect, l.color.to_hex()));
+    }
+    kv("light_zones_restore", u8::from(s.restore_light_zones).to_string());
+    kv("light_brightness", s.light_brightness.to_string());
+    kv("light_speed", s.light_speed.to_string());
+    kv("light_left", u8::from(s.light_left).to_string());
     kv("per_key", s.per_key.iter().map(|c| c.to_hex()).collect::<Vec<_>>().join(","));
+    kv("per_key_restore", u8::from(s.restore_per_key).to_string());
+    if let Some(m) = s.op_mode {
+        kv("op_mode", m.label().to_ascii_lowercase());
+    }
+    if let Some(on) = s.fn_lock {
+        kv("fn_lock", u8::from(on).to_string());
+    }
     // Keyboard.
     kv("win_key", u8::from(s.win_key).to_string());
     kv("kb_timeout", s.kb_timeout.to_string());
@@ -381,9 +489,34 @@ mod tests {
             experimental: true,
             logo_effect: LogoEffect::Neon,
             logo_color: Rgb::new(9, 8, 7),
+            light_bar_effect: LightBarEffect::Twinkling,
+            light_bar_color: Rgb::new(6, 5, 4),
+            light_brightness: 40,
+            light_speed: 2,
+            light_left: false,
             per_key: vec![Rgb::new(1, 2, 3), Rgb::new(255, 0, 0)],
+            restore_per_key: true,
+            op_mode: Some(OpMode::Performance),
+            fn_lock: Some(false),
+            restore_logo: true,
+            restore_light_bar: true,
+            restore_light_zones: true,
+            lights: vec![
+                LightChoice { key: "kyd100-21".into(), effect: 7, color: Rgb::new(1, 0, 2) },
+                LightChoice { key: "keyboard-667a".into(), effect: 0, color: Rgb::new(3, 4, 5) },
+            ],
         };
         assert_eq!(parse(&serialize(&s)), s);
+    }
+
+    #[test]
+    fn light_choices_are_kept_per_light() {
+        let mut s = parse("light:a=3,#010203\nlight:a=4,#010203\nlight:b=x,#010203\nlight:c=1\nop_mode=warp");
+        assert_eq!(s.lights, [LightChoice { key: "a".into(), effect: 3, color: Rgb::new(1, 2, 3) }]);
+        assert_eq!(s.op_mode, None);
+        s.remember_light(LightChoice { key: "a".into(), effect: 9, color: Rgb::new(0, 0, 0) });
+        s.remember_light(LightChoice { key: "b".into(), effect: 1, color: Rgb::new(0, 0, 0) });
+        assert_eq!(s.lights.iter().map(|l| l.effect).collect::<Vec<_>>(), [9, 1]);
     }
 
     #[test]
@@ -408,7 +541,20 @@ mod tests {
         assert!(parse("experimental=1").experimental);
         assert_eq!(parse("logo_effect=2").logo_effect, LogoEffect::Breathing);
         assert_eq!(parse("logo_color=#102030").logo_color, Rgb::new(0x10, 0x20, 0x30));
-        for bad in ["experimental=yes", "logo_effect=4", "logo_effect=", "logo_color=#12"] {
+        assert_eq!(parse("light_bar_effect=5").light_bar_effect, LightBarEffect::Twinkling);
+        assert_eq!(parse("light_speed=9").light_speed, 9);
+        assert!(!parse("light_left=0").light_left);
+        assert_eq!(parse("light_bar_color=#A0B0C0").light_bar_color, Rgb::new(0xA0, 0xB0, 0xC0));
+        for bad in [
+            "experimental=yes",
+            "logo_effect=4",
+            "logo_effect=",
+            "logo_color=#12",
+            "light_bar_effect=11",
+            "light_speed=0",
+            "light_speed=10",
+            "light_brightness=101",
+        ] {
             assert_eq!(parse(bad), d, "{bad}");
         }
     }
@@ -463,7 +609,7 @@ mod tests {
     #[test]
     fn out_of_range_values_are_ignored() {
         let s = parse(
-            "cpu_pct=101\ngpu_pct=-1\ngpu_oc=3\nkb_effect=6\nkb_speed=10\nkb_brightness=255\n\
+            "cpu_pct=101\ngpu_pct=-1\ngpu_oc=3\nkb_effect=8\nkb_speed=10\nkb_brightness=255\n\
              kb_direction=0\nturbo=yes\ncpu_fan=AUTO\nzone0=#FF0000\nzone5=#FF0000\nzone1=#FF00\n\
              gpu_oc=99999999999\n",
         );
@@ -632,13 +778,13 @@ mod tests {
         assert_eq!(parse(&format!("kb_speed={KB_MAX_SPEED}")).kb.speed, KB_MAX_SPEED);
         assert_eq!(parse("kb_brightness=0").kb.brightness, 0);
         assert_eq!(parse(&format!("kb_brightness={KB_MAX_BRIGHTNESS}")).kb.brightness, KB_MAX_BRIGHTNESS);
-        assert_eq!(parse("kb_direction=2").kb.direction, Direction::LeftToRight);
-        assert_eq!(parse("kb_direction=2\nkb_direction=1").kb.direction, Direction::RightToLeft);
+        assert_eq!(parse("kb_direction=2").kb.direction, Direction::RightToLeft);
+        assert_eq!(parse("kb_direction=2\nkb_direction=1").kb.direction, Direction::LeftToRight);
         assert_eq!(parse("kb_timeout=255").kb_timeout, 255);
         assert_eq!(parse("kb_color=#abcdef").kb.color, Rgb::new(0xAB, 0xCD, 0xEF));
         assert_eq!(parse("kb_color=010203").kb.color, Rgb::new(1, 2, 3));
         for bad in [
-            "kb_effect=6",
+            "kb_effect=8",
             "kb_effect=256",
             "kb_speed=10",
             "kb_brightness=101",

@@ -9,14 +9,15 @@
 //!   rusty-predator --status [FILE] read-only hardware report to FILE (or stdout; but the
 //!                                 elevation prompt starts a new process, so stdout is only
 //!                                 seen from an already elevated prompt: pass FILE)
-//!   rusty-predator --detect [FILE] exhaustive read-only feature sweep to FILE (what the window's
-//!                                 Detect button writes), for bringing up a new laptop model
+//!   rusty-predator --detect [FILE] support report to FILE (what the window's Support report
+//!                                 button writes): Windows version, the exhaustive read-only
+//!                                 feature sweep, the settings and the newest part of the log
 //!
 //! Needs administrator rights (the BIOS WMI methods refuse other callers); the manifest that
 //! build.rs embeds requires elevation. Everything else lives in the library crate.
 
 use rusty_predator::gui::{self, StartMode};
-use rusty_predator::{status_report, wmi};
+use rusty_predator::{models, status_report, system, wmi};
 use windows::Win32::System::Com::{CoInitializeEx, COINIT_APARTMENTTHREADED};
 
 /// Write `text` to `out` (or stdout); exit code 0 on success, 1 if the write failed or the report
@@ -34,19 +35,20 @@ fn write_report(out: Option<&str>, text: &str) -> i32 {
 /// `--status`: the read-only hardware report.
 fn status_mode(out: Option<&str>) -> i32 {
     let text = match wmi::Wmi::connect() {
-        Ok(w) => status_report::report(w).0,
+        Ok(w) => {
+            let ec_hid = rusty_predator::hid::ec_hid::detect().is_some();
+            status_report::report(w, models::find(&system::firmware_ids().0, ec_hid)).0
+        }
         Err(e) => format!("error: {e}\n"),
     };
     write_report(out, &text)
 }
 
-/// `--detect`: the exhaustive read-only feature sweep (same file the Detect button writes).
+/// `--detect`: the support report (same file the Support report button writes).
 fn detect_mode(out: Option<&str>) -> i32 {
-    let (product, bios) = rusty_predator::system::firmware_ids();
-    let text = match wmi::Wmi::connect() {
-        Ok(w) => status_report::detect(w, &product, &bios, &rusty_predator::hid::bus::list()).0,
-        Err(e) => format!("error: {e}\n"),
-    };
+    rusty_predator::log::init();
+    rusty_predator::log::line("--detect: support report");
+    let text = status_report::support_report(rusty_predator::hid::ec_hid::detect().as_ref());
     write_report(out, &text)
 }
 

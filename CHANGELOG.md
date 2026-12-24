@@ -1,14 +1,75 @@
 # Changelog
 
-## Unreleased
+## 0.3.0 (2026-12-24)
+- **Fixed, on the PT515-51** (all found by reading its firmware again, code by code):
+  - the Turbo button did nothing visible when the GPU level was Faster;
+  - after the button switched Turbo off, the Auto fans could stay at the Turbo speed;
+  - the support report no longer makes a call that writes to memory address 0;
+  - the lighting effects have their real names (Twinkling, Breathing, Wave, Zoom, Meteor), and only
+    Wave offers a direction;
+  - the Win key lock is no longer hidden on a panel without overdrive.
+- **Added:** an overheating guard for Custom fan speeds on models whose firmware has none (PT515-51,
+  PH717-71, PHN16-71, one ANV15-51 board): all fans go to Max at 92 °C CPU or 85 °C GPU until it has
+  cooled down. On these models exiting the app now puts Custom fans on Auto.
+- **Fixed, on other models:**
+  - fan speeds go out as the plain percentage everywhere but on the PT515-51, whose table was also
+    used on others (50 % went out as about 73 %);
+  - where Custom only adds to Auto, the window says so and uses the firmware's steps;
+  - the Turbo button works on laptops that only report it (PH315-53 and others);
+  - the zones of Predators before 2022 are switched on, and Shifting no longer goes out black;
+  - AN515-58 and AN517-55 colours were dimmed twice;
+  - a sleeping GPU (0 °C) no longer switches the fan curves to Auto;
+  - fans are found after a cold start, and no fan is shown that isn't there;
+  - CoolBoost, the GPU switch, adaptive charging, a light bar and the backlight timeout are no longer
+    shown where they only seem to exist;
+  - the GPU mode box shows the setting, not always Automatic, and AMD laptops in Hybrid as Hybrid;
+  - left and right were swapped in the lighting direction;
+  - the mode key no longer switches once at start.
+- **Changed:** the firmware mode you choose, the logo, the light bar and the HID lights come back at
+  start and after sleep. Higher modes are off on battery and return with the adapter. Turbo uses the
+  laptop's own Turbo mode where it has one. Quiet and Eco keep the fans on Auto. A USB-C charger no
+  longer counts as the AC adapter where the laptop can tell.
+- **Added, with Experimental features:** Fn lock, the charge window of 2025+ models, brightness of
+  one-colour Nitro keyboards, Meteor and Twinkling on three Nitros, the Infinity Mirror's effects,
+  more effects on EC lights (each light is asked what it can do), zone colours on HID keyboards,
+  Darfon per-key keyboards (PH717-71, PT917-71), and the Win key lock and timeout of USB keyboards.
+- **Added, shown only:** battery charge cycles, a running calibration, the power limits of each mode on
+  2025+ models, and a warning when the battery charges past the limit.
+- **Added:** mode and Sense keys that arrive as HID reports, and Fn+F as the mode key.
+- **Added:** a table of about 140 known Predator and Nitro models and what each does differently,
+  from Acer's own model files, BIOS images and the user reports of other tools. The window's last
+  line says how well your laptop is known, and the support report lists what was adjusted. See
+  [Supported laptops](docs/supported-laptops.md). Only the PT515-51 was tested. In short:
+  - functions that answer but do nothing, or cause trouble, are hidden on the models known for it
+    (CoolBoost, operating modes, LCD overdrive, boot animation, Win key lock, backlight timeout,
+    GPU switch, keyboard lighting);
+  - only the operating modes that work are offered, and they are set by way of Balanced, because
+    some firmware only steps up or down from the current one;
+  - on the PH717-71 and one of the ANV15-51's two boards, a Custom speed is the fan's real speed
+    with nothing to raise it, so a fan never gets less than 30 %.
+- **Fixed:** the keyboard lighting command on Nitros and on models from interface 2.86 (about 2022)
+  on. They expect other contents than the PT515-51, and their zones have to be switched on first.
+  On those models the lighting now needs **Experimental features**.
+- **Added:** the Meteor and Twinkling keyboard effects on models from interface 2.86 on, and zone
+  colours on models whose firmware can set but not read them.
+- **Fixed:** settings and sensors a laptop doesn't have, but whose firmware answers with `0xFF` or 0,
+  are no longer shown. The backlight timeout uses the selector the laptop's SMBIOS names. The GPU
+  switch follows the firmware's list of GPU modes, so Automatic is offered before it is ever set.
 
-- **Added:** a **Detect** button (and tray item "Detect features", and `--detect [FILE]` on the
-  command line) that writes an exhaustive read-only report of everything this laptop's firmware
-  answers — every misc setting, gaming LED, APGe function, the fan table and the full `--status`
-  output — to `%APPDATA%\RustyPredator\detect-<model>.txt`, then opens Explorer on it. It only
-  reads; it writes nothing to the firmware. The file is for bringing up support on a new model.
-  It also includes Acer's SMBIOS data (gaming-interface version, keyboard type) and the battery
-  charge-limit status.
+- **Added:** a log, always on, in `%APPDATA%\RustyPredator\rusty-predator.log`. It records each
+  start (version, model, BIOS, Windows, detected features), every status-line message, every
+  value written to the firmware and the HID lights with the answer, power and sleep changes,
+  firmware button events and crashes. It is cut to its newest half past 1 MB, and the user folder
+  is written as `%USERPROFILE%`. The `debug` file now only adds the PredatorSense button's key
+  events; `debug.log` is no longer written.
+- **Added:** a **Support report** button (also in the tray menu, and `--detect [FILE]` on the
+  command line) that writes one file to send to the developer, to
+  `%APPDATA%\RustyPredator\support-<model>.txt`, and opens Explorer on it. It holds the Rusty
+  Predator and Windows versions, `settings.ini`, the newest part of the log, and an exhaustive
+  read-only report of everything this laptop's firmware answers: every misc setting, gaming LED,
+  APGe function, the fan table, Acer's SMBIOS data (gaming-interface version, keyboard type), the
+  battery and light-bar answers, the HID devices and the full `--status` output. Making it writes
+  nothing to the firmware.
 - **Changed:** the window shows only the features this laptop has. Controls for missing features
   are hidden instead of greyed out, empty groups disappear, and the window sizes itself to fit.
   The tray menu follows the same rules.
@@ -26,11 +87,27 @@
   logo / light bar / InfiniteRing lights, and the embedded controller's zoned lighting (KYD100).
   Each light gets an effect and a colour. Per-key keyboards also get a **Per-key** window with a
   button per key, laid out from Acer's own key tables, plus Fill all and Apply. Like the firmware
-  features above, changing them needs **Experimental features**. The Detect report now also lists
+  features above, changing them needs **Experimental features**. The support report also lists
   the HID collections it finds.
-- **Fixed:** on laptops whose firmware reports no fan duty (Compal and Quanta boards), a Custom
-  fan speed is now sent as the plain percentage those firmwares expect, not through the
-  PT515-51's calibration. A laptop whose GPU switch is set to Automatic no longer loses the GPU
+- **Added, for newer Predator and Nitro laptops** (encodings from PredatorSense 5's services,
+  checked against OpenSense; changing them needs Experimental features):
+  - the light bar the firmware drives: Off, Static, Breathing, Neon, Wave and Twinkling, with a
+    colour;
+  - **Dust Defender**, which runs the fans backwards for a while to blow dust out, and shows when
+    it is running;
+  - on 2025+ models with the embedded controller's USB interface: the operating modes go
+    through it (with its rule for battery and weak USB-C adapters), the
+    keyboard backlight timeout too, and the window shows the GPU overclock and Whisper Mode of the
+    current mode;
+  - for the HID lights: shared brightness, speed and direction, Acer's full effect lists for the
+    Darfon logo, light bar and InfiniteRing and for the EC lighting keyboard, Wave on Sunrex
+    keyboards, and the **MagForce WASD keys** on the Helios 16/18 of 2024 and 2025.
+- **Added, shown only:** Acer's adaptive charging (on or off, and the learned charging window). Its
+  switch is known from Acer's code alone, so Rusty Predator doesn't change it. The support report
+  lists it, the light-bar layout and the embedded controller's answers.
+- **Fixed:** the light bar was never detected, because the firmware answers its layout as a byte
+  array.
+- **Fixed:** a laptop whose GPU switch is set to Automatic no longer loses the GPU
   mode setting. On firmware from interface 2.86 the Turbo LED is left to the firmware, whose
   newer LED call the app can't drive yet.
 

@@ -6,12 +6,13 @@
 //! keyboard zone 1 red. Not part of the shipped program.
 
 use rusty_predator::controller::{part, Backend, Capabilities, Controller};
+use rusty_predator::models;
 use rusty_predator::protocol::{
     decode_fan_mode, decode_misc, decode_rgb, decode_turbo_led, format_sensor, FanGroup, FanMode, GpuOc, Method,
     MiscSetting, Rgb, Sensor, FAN_SLOTS, TURBO_LED_ID,
 };
 use rusty_predator::settings::Settings;
-use rusty_predator::system::power_status;
+use rusty_predator::system::{firmware_ids, power_status};
 use rusty_predator::wmi::{init_security, Wmi};
 use std::fmt::Write as _;
 use std::thread::sleep;
@@ -92,7 +93,7 @@ fn check_all_slots(r: &mut Report, hw: &Wmi, caps: &Capabilities, want: FanMode,
 /// Snapshot, run the steps, then restore and verify the starting state.
 fn run(r: &mut Report) -> Result<(), String> {
     let hw = Wmi::connect().map_err(|e| e.to_string())?;
-    let caps = Capabilities::detect(&hw);
+    let caps = Capabilities::detect(&hw, models::find(&firmware_ids().0, false));
     r.line(format!("capabilities: fan slots {:#07b}, zones {:#06b}", caps.fan_slots, caps.zones));
     let mut ctl = Controller::new(hw, caps.clone(), Settings::default());
     let (ac, pct) = power_status();

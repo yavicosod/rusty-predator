@@ -8,9 +8,11 @@
 
 use rusty_predator::controller::{Backend, Capabilities, Controller, EcoLimiter};
 use rusty_predator::eco_limits::WindowsEcoLimiter;
+use rusty_predator::models;
 use rusty_predator::protocol::{format_sensor, Method, Sensor, PROFILE_GET};
 use rusty_predator::settings::Settings;
 use rusty_predator::status_report;
+use rusty_predator::system::firmware_ids;
 use rusty_predator::wmi::{init_security, EventStream, Wmi};
 use std::fmt::Write as _;
 use std::path::PathBuf;
@@ -128,7 +130,8 @@ fn wmi_checks(r: &mut Report) {
         }
     };
     r.check(true, &format!("Wmi::connect in {} ms", t0.elapsed().as_millis()));
-    let caps = Capabilities::detect(&hw);
+    let model = models::find(&firmware_ids().0, false);
+    let caps = Capabilities::detect(&hw, model);
     r.check(caps.fan_slots != 0 && !caps.sensors.is_empty(), &format!("detected capabilities: {caps:?}"));
     let raw = hw.call(Method::GetGamingProfile, PROFILE_GET);
     r.check(raw.is_ok(), &format!("raw GetGamingProfile -> {raw:x?}"));
@@ -156,7 +159,7 @@ fn wmi_checks(r: &mut Report) {
     let per_refresh = t0.elapsed().as_millis() / 20;
     r.check(per_refresh < 500, &format!("one sensor refresh takes {per_refresh} ms"));
 
-    let (report, _) = status_report::report(ctl.hw);
+    let (report, _) = status_report::report(ctl.hw, model);
     r.check(!report.starts_with("error") && report.contains("sensors"), "status report renders from live WMI");
     match EventStream::open() {
         Ok(_) => r.check(true, "APGeEvent subscription opens"),
