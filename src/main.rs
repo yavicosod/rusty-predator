@@ -9,9 +9,9 @@
 //!   rusty-predator --status [FILE] read-only hardware report to FILE (or stdout; but the
 //!                                 elevation prompt starts a new process, so stdout is only
 //!                                 seen from an already elevated prompt: pass FILE)
-//!   rusty-predator --detect [FILE] support report to FILE (what the window's Support report
-//!                                 button writes): Windows version, the exhaustive read-only
-//!                                 feature sweep, the settings and the newest part of the log
+//!   rusty-predator --detect [FILE] support report to FILE: Windows version, the read-only feature
+//!                                 sweep, the settings and the log (longer than in the report the
+//!                                 window sends or saves, and with real times)
 //!
 //! Needs administrator rights (the BIOS WMI methods refuse other callers); the manifest that
 //! build.rs embeds requires elevation. Everything else lives in the library crate.
@@ -44,7 +44,7 @@ fn status_mode(out: Option<&str>) -> i32 {
     write_report(out, &text)
 }
 
-/// `--detect`: the support report (same file the Support report button writes).
+/// `--detect`: the support report (like the Report a problem window, with a longer log and real times).
 fn detect_mode(out: Option<&str>) -> i32 {
     rusty_predator::log::init();
     rusty_predator::log::line("--detect: support report");

@@ -95,4 +95,4 @@ give the button its original scan code back.
 - **The window opens and closes at once.** This shouldn't happen: a running instance ignores the
   duplicate signal it gets from one press. If it does, turn on the button details of the
   [log](user-guide.md#log), press the button, and attach a
-  [support report](user-guide.md#support-report) to an issue.
+  [report](user-guide.md#report-a-problem) to an issue.

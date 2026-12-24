@@ -19,7 +19,7 @@ use windows::Win32::Networking::WinHttp::{
     WINHTTP_QUERY_STATUS_CODE,
 };
 
-/// Host name of the mailbox. Empty: there is none yet, and the window has no Send report button.
+/// Host name of the mailbox. Empty: there is none yet, and the report can only be saved.
 const MAILBOX: &str = "rusty-predator.yavicosod.workers.dev";
 /// The developer's public key in hex (`cargo run --example reports -- keygen FILE`).
 const DEVELOPER_KEY: &str = "17ef2eab05e2a851bd2b69a3423224a935f6c79661dde60e25efa4f52583f75f";

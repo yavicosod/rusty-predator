@@ -5,10 +5,11 @@ title: "[Laptop] <model, e.g. PH315-54>"
 labels: laptop-support
 ---
 
-**Support report**
-Click **Support report** at the bottom of the window. If the app can't start on your laptop, it
-offers to make the report. Explorer opens with the file selected. Answer the questions at its top,
-save it and drag it into this issue. Making it only reads the hardware.
+**Report**
+Click **Report a problem** at the bottom of the window. If the app can't start on your laptop, it
+offers the same. It only reads the hardware. Then either
+- click **Save as file** and drag the file into this issue (everyone can read it here), or
+- click **Send** and write the code you get here:
 
 **What works / what doesn't**
 - Monitoring (temperatures, fan RPM):

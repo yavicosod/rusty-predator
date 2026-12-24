@@ -15,8 +15,7 @@ PreySense). The last line of the window's System group says how well your laptop
 | Other tools | Users of another tool reported that the same firmware interface works. |
 | Acer's software | Only named in PredatorSense's or NitroSense's own files. |
 
-If your laptop is here and something is wrong, or it isn't here at all, click **Support report** and
-open an issue with the file.
+If your laptop is here and something is wrong, or it isn't here at all, click **Report a problem**.
 
 ## Predator, 2018 to 2021
 | Models | Known from | What is different |

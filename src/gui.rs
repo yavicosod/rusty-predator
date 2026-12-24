@@ -110,8 +110,7 @@ const ID_ZONE: i32 = 140; // + zone
 const ID_KB_COLOR: i32 = 144;
 const ID_SENSOR: i32 = 150; // + index in Sensor::ALL
 const ID_STATUS: i32 = 160;
-const ID_DETECT: i32 = 161;
-const ID_SEND_REPORT: i32 = 162;
+const ID_REPORT: i32 = 161;
 const ID_OP_MODE: i32 = 170;
 const ID_BATTERY_LIMIT: i32 = 171;
 const ID_LOGO_EFFECT: i32 = 172;
@@ -139,8 +138,7 @@ const IDM_EXIT: usize = 202;
 const IDM_TURBO_BUTTON: usize = 203;
 const IDM_ECO: usize = 204;
 const IDM_BALANCED: usize = 205;
-const IDM_DETECT: usize = 206;
-const IDM_SEND_REPORT: usize = 207;
+const IDM_REPORT: usize = 206;
 
 /// Tray icon callback (mouse message in the low word of lParam).
 const WM_APP_TRAY: u32 = WM_APP + 1;
@@ -328,10 +326,10 @@ const ROW_X: i32 = 20;
 const COLUMN: i32 = GROUP_W + GROUP_X;
 /// Right end of the rows, as far from the window's edge as their left end.
 const ROW_END: i32 = CLIENT_W - ROW_X;
-/// Width of the Support report button.
-const DETECT_W: i32 = 110;
+/// Width of the Report a problem button.
+const REPORT_W: i32 = 120;
 /// Width of the status line: what the button next to it leaves.
-const STATUS_W: i32 = ROW_END - ROW_X - DETECT_W - GAP_X;
+const STATUS_W: i32 = ROW_END - ROW_X - REPORT_W - GAP_X;
 const GAP_X: i32 = 6;
 const GAP_Y: i32 = 6;
 /// Space above a group's first row (its title) and below its last row.
@@ -756,7 +754,7 @@ impl App {
     }
 
     /// Create the group boxes, from number `split` on in a second column, and below them the status line
-    /// and the report buttons. Returns where the first group starts, where each one ends and the height
+    /// and the report button. Returns where the first group starts, where each one ends and the height
     /// of it all.
     unsafe fn build_groups(&mut self, split: usize) -> Vec<i32> {
         let caps = self.ctl.caps.clone();
@@ -778,20 +776,14 @@ impl App {
             lowest = lowest.max(y);
         }
         self.column_x = 0;
-        let send = crate::send::configured();
         let columns = if split < GROUPS { COLUMN } else { 0 };
-        let status = |w| Ctl { kind: Kind::Label(""), id: ID_STATUS, w, show: true };
-        let save = Ctl { kind: Kind::Button("Support report"), id: ID_DETECT, w: DETECT_W, show: true };
-        let send_button = Ctl { kind: Kind::Button("Send report"), id: ID_SEND_REPORT, w: DETECT_W, show: send };
-        let beside = if send { STATUS_W - DETECT_W - GAP_X } else { STATUS_W };
-        let bottom = if send && columns == 0 {
-            // Next to two buttons the status line would be too short.
-            let next = self.row(lowest, &[status(ROW_END - ROW_X)]);
-            let space = Ctl { kind: Kind::Label(""), id: -1, w: beside, show: true };
-            self.row(next, &[space, save, send_button])
-        } else {
-            self.row(lowest, &[status(beside + columns), save, send_button])
-        };
+        let bottom = self.row(
+            lowest,
+            &[
+                Ctl { kind: Kind::Label(""), id: ID_STATUS, w: STATUS_W + columns, show: true },
+                Ctl { kind: Kind::Button("Report a problem"), id: ID_REPORT, w: REPORT_W, show: true },
+            ],
+        );
         // Below the last row, the same space as below a group's.
         ends.push(bottom - GAP_Y + GROUP_BOTTOM);
         ends
@@ -1548,10 +1540,7 @@ impl App {
             let _ = AppendMenuW(menu, MF_STRING | check(s.turbo_button), IDM_TURBO_BUTTON, w!("Watch Turbo button"));
         }
         let _ = AppendMenuW(menu, MF_SEPARATOR, 0, None);
-        let _ = AppendMenuW(menu, MF_STRING, IDM_DETECT, w!("Support report"));
-        if crate::send::configured() {
-            let _ = AppendMenuW(menu, MF_STRING, IDM_SEND_REPORT, w!("Send report..."));
-        }
+        let _ = AppendMenuW(menu, MF_STRING, IDM_REPORT, w!("Report a problem"));
         let _ = AppendMenuW(menu, MF_STRING, IDM_EXIT, w!("Exit"));
         let mut pt = POINT::default();
         let _ = GetCursorPos(&raw mut pt);
@@ -1668,28 +1657,14 @@ impl App {
         }
     }
 
-    /// Read-only: write the support report (`status_report::support_report`: the feature sweep,
-    /// Windows version, settings and log) next to the settings file, open Explorer on it and say
-    /// to send it. Uses its own short-lived WMI connection; writes nothing to the firmware.
-    unsafe fn detect_features(&mut self) {
-        crate::log::line("support report requested");
-        match save_support_report(self.ctl.ec_hid.as_ref()) {
-            Ok(()) => {
-                let msg = "Support report saved: add what doesn't work, then send the file";
-                self.notify_if_hidden(msg);
-                self.set_status(msg);
-            }
-            Err(e) => self.set_status(&format!("Support report failed: {e}")),
-        }
-    }
-
-    /// Open the Send report window with a fresh report. Nothing is sent before the user clicks Send there.
-    unsafe fn send_report(&mut self) {
+    /// Collect the support report (`status_report::support_report`, read-only) and open the window that
+    /// sends or saves it. Nothing leaves this PC before the user clicks Send there.
+    unsafe fn report_problem(&mut self) {
         // Collecting it takes a second or two.
         self.set_status("Preparing the report...");
         let _ = UpdateWindow(item(self.hwnd, ID_STATUS));
         crate::send_window::open(&status_report::support_report(self.ctl.ec_hid.as_ref()), Some(self.hwnd));
-        self.set_status("The report is in its own window. Nothing is sent before you click Send there.");
+        self.set_status("The report is in its own window");
     }
 
     /// Turbo from the window's button or the tray menu.
@@ -1769,8 +1744,7 @@ impl App {
                 };
                 self.done(r, if on { "Win key on" } else { "Win key locked (Windows and Menu keys off)" });
             }
-            ID_DETECT if code == BN_CLICKED_ => self.detect_features(),
-            ID_SEND_REPORT if code == BN_CLICKED_ => self.send_report(),
+            ID_REPORT if code == BN_CLICKED_ => self.report_problem(),
             ID_BOOT if code == BN_CLICKED_ => {
                 let on = self.is_checked(ID_BOOT);
                 let r = self.ctl.set_boot_animation(on);
@@ -2358,8 +2332,7 @@ impl App {
             IDM_TURBO => self.toggle_turbo(),
             IDM_ECO => self.toggle_eco(),
             IDM_BALANCED => self.toggle_balanced(),
-            IDM_DETECT => self.detect_features(),
-            IDM_SEND_REPORT => self.send_report(),
+            IDM_REPORT => self.report_problem(),
             IDM_TURBO_BUTTON => {
                 self.ctl.settings.turbo_button = !self.ctl.settings.turbo_button;
                 self.watch_turbo_button();
@@ -2605,40 +2578,34 @@ unsafe fn error_box(text: &str) {
     MessageBoxW(None, &wide(text), &wide(TITLE), MB_ICONERROR | MB_OK);
 }
 
-/// Write the support report next to the settings file and open Explorer on it.
-fn save_support_report(ec: Option<&hid::ec_hid::EcHid>) -> std::result::Result<(), String> {
-    let text = status_report::support_report(ec);
+/// Write `text` next to the settings file and open Explorer on it; returns the file's name.
+pub(crate) fn save_report(text: &str) -> std::result::Result<String, String> {
     let dir = settings::path().and_then(|p| p.parent().map(std::path::Path::to_path_buf));
     let dir = dir.ok_or("%APPDATA% is not set")?;
     let product = firmware_ids().0;
     let safe: String = product.chars().map(|c| if c.is_ascii_alphanumeric() || c == '-' { c } else { '_' }).collect();
-    let path = dir.join(if safe.is_empty() { "support.txt".into() } else { format!("support-{safe}.txt") });
+    let name = if safe.is_empty() { "support.txt".to_string() } else { format!("support-{safe}.txt") };
+    let path = dir.join(&name);
     // With the user's own rights, like everything in this folder.
     let write = || {
         std::fs::create_dir_all(&dir)?;
-        std::fs::write(&path, &text)
+        std::fs::write(&path, text)
     };
     crate::system::as_plain_user(write).map_err(|e| e.to_string())?;
     reveal_in_explorer(&path);
-    Ok(())
+    Ok(name)
 }
 
-/// The app can't run here (`why`): say so, and offer the support report that could change that.
-unsafe fn offer_support_report(why: &Error) {
+/// The app can't run here (`why`): say so, and offer the report that could change that.
+unsafe fn offer_report(why: &Error) {
     let text = format!(
-        "Cannot reach the Acer gaming interface.\n\n{why}\n\nIs this an Acer gaming laptop? Then a support report \
-         shows what it has instead. It only reads.\n\nCreate the report now?"
+        "Cannot reach the Acer gaming interface.\n\n{why}\n\nIs this an Acer gaming laptop? Then please report it: \
+         that can make Rusty Predator work here. You will see the whole report before you send or save it.\n\n\
+         Prepare the report now?"
     );
-    if MessageBoxW(None, &wide(&text), &wide(TITLE), MB_YESNO | MB_ICONERROR) != IDYES {
-        return;
-    }
-    let ec = hid::ec_hid::detect();
-    if let Err(e) = save_support_report(ec.as_ref()) {
-        error_box(&format!("Support report failed: {e}"));
-    }
-    let ask = "Send the report to the developer too? You will see all of it before anything is sent.";
-    if crate::send::configured() && MessageBoxW(None, &wide(ask), &wide(TITLE), MB_YESNO | MB_ICONQUESTION) == IDYES {
-        if let Some(window) = crate::send_window::open(&status_report::support_report(ec.as_ref()), None) {
+    if MessageBoxW(None, &wide(&text), &wide(TITLE), MB_YESNO | MB_ICONERROR) == IDYES {
+        let report = status_report::support_report(hid::ec_hid::detect().as_ref());
+        if let Some(window) = crate::send_window::open(&report, None) {
             let _ = window.join();
         }
     }
@@ -2819,7 +2786,7 @@ pub fn run(mode: StartMode) -> i32 {
         let wmi = match Wmi::connect() {
             Ok(w) => w,
             Err(e) => {
-                offer_support_report(&e);
+                offer_report(&e);
                 return 1;
             }
         };
@@ -2939,8 +2906,7 @@ mod tests {
             ID_USB_CHARGE,
             ID_KB_COLOR,
             ID_STATUS,
-            ID_DETECT,
-            ID_SEND_REPORT,
+            ID_REPORT,
             ID_OP_MODE,
             ID_BATTERY_LIMIT,
             ID_LOGO_EFFECT,
@@ -3036,7 +3002,7 @@ mod tests {
             &[44, 110, 58, 130],
             &[64, 140, 38, 150],
             &[70, 70, 70, 70, 116],
-            &[STATUS_W, DETECT_W],
+            &[STATUS_W, REPORT_W],
         ];
         for widths in rows {
             let items: Vec<(i32, bool)> = widths.iter().map(|&w| (w, true)).collect();
@@ -3044,8 +3010,8 @@ mod tests {
             let end = xs.last().unwrap() + widths.last().unwrap();
             assert!(end <= GROUP_X + GROUP_W, "{widths:?} ends at {end}");
         }
-        // The Support report button ends where the rows do.
-        assert_eq!(pack_row(ROW_X, &[(STATUS_W, true), (DETECT_W, true)])[1] + DETECT_W, ROW_END);
+        // The Report a problem button ends where the rows do.
+        assert_eq!(pack_row(ROW_X, &[(STATUS_W, true), (REPORT_W, true)])[1] + REPORT_W, ROW_END);
     }
 
     #[test]

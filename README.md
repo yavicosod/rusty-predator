@@ -79,7 +79,7 @@ runtime. It was called Predator Lite up to version 0.1.1.
 - **Tested and inspectable.**
   - More than 300 unit tests run against a simulated firmware.
   - `--status` writes a read-only hardware report.
-  - A log records what the app does, and the **Support report** button gathers it with a
+  - A log records what the app does, and the **Report a problem** button gathers it with a
     full hardware report into one file to send.
 
 ## Features
@@ -148,10 +148,10 @@ Two things were measured on the PT515-51 and may differ on other models:
   percentage shown. The duty readout shows the real value.
 - **PredatorSense button scan code.**
 
-**Help add your laptop.** Click **Support report** at the bottom of the window (it only reads
-the hardware). Explorer opens with the file selected; open an issue with that file and your
-model name. Or click **Send report** to send it without an account, encrypted and anonymous
-([privacy](docs/user-guide.md#send-report)).
+**Help add your laptop.** Click **Report a problem** at the bottom of the window (it only reads the
+hardware) and write what doesn't work. **Send** brings it to the developer, encrypted, without an
+account or your name. **Save as file** gives you a file to attach to an issue instead. See
+[what is in it](docs/user-guide.md#report-a-problem).
 
 **Known limitations**
 - The executable is not code-signed, so Windows SmartScreen may warn on the first start

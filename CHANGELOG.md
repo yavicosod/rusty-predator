@@ -1,8 +1,14 @@
 # Changelog
+## 0.3.3 (2026-12-24)
+- **Changed:** one button, **Report a problem**, replaces **Support report** and **Send report**. Its
+  window offers both ways, each explained next to its button: **Send** (encrypted, straight to the
+  developer) and **Save as file** (nothing is sent). A saved file now holds exactly what the window
+  shows, without dates and times.
+
 ## 0.3.2 (2026-12-24)
 - **Added:** a **Send report** button. It shows the whole report, you can change it, and only when you
   click Send there is it encrypted and sent to the developer. No account is needed, and the report
-  doesn't say who you are. See [what is sent](docs/user-guide.md#send-report).
+  doesn't say who you are. See [what is sent](docs/user-guide.md#report-a-problem).
 - **Fixed:** the bottom of the window could be below the edge of the screen. It now opens inside the
   screen, and has two columns when one doesn't fit (many features, or a high Windows scaling).
 

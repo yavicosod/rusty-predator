@@ -1,8 +1,8 @@
-//! The Send report window: asks what doesn't work, shows everything else that would be sent, and
-//! sends it only when the user clicks Send. Runs on a thread of its own, so the main window keeps its
-//! timers and hotkeys, and it also works when the main window can't start.
+//! The Report a problem window: asks what doesn't work, shows everything else in the report, and sends
+//! it to the developer or saves it as a file, only on a click. Runs on a thread of its own, so the
+//! main window keeps its timers and hotkeys, and it also works when the main window can't start.
 
-use crate::gui::{make_icon, message_font, wide, work_area};
+use crate::gui::{make_icon, message_font, save_report, wide, work_area};
 use crate::send;
 use crate::system::size_u32;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -19,38 +19,49 @@ use windows::Win32::UI::WindowsAndMessaging::{
     GetDlgItem, GetMessageW, GetNextDlgTabItem, GetWindowLongPtrW, GetWindowRect, GetWindowTextLengthW, GetWindowTextW,
     IsDialogMessageW, LoadCursorW, MessageBoxW, PostMessageW, PostQuitMessage, RegisterClassExW, SendMessageW,
     SetForegroundWindow, SetWindowLongPtrW, SetWindowTextW, ShowWindow, TranslateMessage, CW_USEDEFAULT, GWLP_USERDATA,
-    HMENU, ICON_BIG, ICON_SMALL, IDC_ARROW, IDYES, MB_DEFBUTTON2, MB_ICONQUESTION, MB_YESNO, MSG, SW_SHOWNORMAL,
-    WINDOW_EX_STYLE, WINDOW_STYLE, WM_APP, WM_CLOSE, WM_COMMAND, WM_CTLCOLORSTATIC, WM_DESTROY, WM_KEYDOWN, WM_SETFONT,
-    WM_SETICON, WNDCLASSEXW, WS_CAPTION, WS_CHILD, WS_EX_CLIENTEDGE, WS_MINIMIZEBOX, WS_OVERLAPPED, WS_SYSMENU,
-    WS_TABSTOP, WS_VISIBLE, WS_VSCROLL,
+    HMENU, ICON_BIG, ICON_SMALL, IDC_ARROW, IDYES, MB_DEFBUTTON2, MB_ICONQUESTION, MB_YESNO, MSG, SW_HIDE,
+    SW_SHOWNORMAL, WINDOW_EX_STYLE, WINDOW_STYLE, WM_APP, WM_CLOSE, WM_COMMAND, WM_CTLCOLORSTATIC, WM_DESTROY,
+    WM_KEYDOWN, WM_SETFONT, WM_SETICON, WNDCLASSEXW, WS_CAPTION, WS_CHILD, WS_EX_CLIENTEDGE, WS_MINIMIZEBOX,
+    WS_OVERLAPPED, WS_SYSMENU, WS_TABSTOP, WS_VISIBLE, WS_VSCROLL,
 };
 
 const CLASS: PCWSTR = w!("RustyPredator.Send");
-const TITLE: PCWSTR = w!("Rusty Predator: send report");
+const TITLE: PCWSTR = w!("Rusty Predator: report a problem");
 const ID_ANSWER: i32 = 10;
 const ID_SEND: i32 = 11;
 const ID_NOTE: i32 = 12;
 const ID_DETAILS: i32 = 13;
 const ID_QUESTION: i32 = 14;
 const ID_DETAILS_TITLE: i32 = 15;
+const ID_SAVE: i32 = 16;
+const ID_ABOUT_SEND: i32 = 17;
+const ID_ABOUT_SAVE: i32 = 18;
 /// The result from the sending thread: lParam is a `Box<Result<String, String>>`.
 const WM_APP_SENT: u32 = WM_APP + 1;
 /// `GWLP_USERDATA` once the report was sent: the button closes the window, and nothing can be lost.
 const SENT: isize = 1;
+/// The same once it was saved, until the text changes.
+const SAVED: isize = 2;
 // Edit control styles and messages (`winuser.h`).
 const ES_MULTILINE: u32 = 0x4;
 const ES_AUTOVSCROLL: u32 = 0x40;
 const ES_WANTRETURN: u32 = 0x1000;
 const EM_SETLIMITTEXT: u32 = 0xC5;
 const EM_SETREADONLY: u32 = 0xCF;
+const EN_CHANGE: usize = 0x300;
 const WIDTH: i32 = 640;
-const HEIGHT: i32 = 560;
-const MIN_HEIGHT: i32 = 360;
+const HEIGHT: i32 = 610;
+const MIN_HEIGHT: i32 = 430;
 const QUESTION: &str = "What doesn't work, and what happens instead?\n\
     Name the key, light or fan, and say whether it works in PredatorSense or NitroSense. Any language is fine.";
-const PRIVACY: &str = "Encrypted on this PC: only the developer can read it. The mailbox deletes it after 90 days. \
-    The report has no name or serial number in it, so please don't type your name, email address or passwords. \
-    Cloudflare runs the mailbox and sees your IP address while you send; it isn't stored with the report.";
+const ABOUT_SEND: &str =
+    "Sends it straight to the developer, encrypted. You need no account, and it doesn't say who you \
+    are, so you get no answer. It is deleted after 90 days. Cloudflare runs the mailbox and sees your IP address \
+    while you send; it isn't stored with the report.";
+const ABOUT_SAVE: &str = "Sends nothing. The report stays on this PC and Explorer shows you the file; you decide who \
+    gets it. Choose this without internet, or if you want an answer: attach the file to an issue on GitHub. You \
+    need an account there, and everyone can read it.";
+const START_NOTE: &str = "Nothing has been sent or saved yet. Please don't type your name, email address or passwords.";
 
 static OPEN: AtomicBool = AtomicBool::new(false);
 
@@ -120,8 +131,8 @@ unsafe fn run(details: &str, over: Option<HWND>) {
     let font = message_font();
     let child = |class: PCWSTR, text: &str, ex: WINDOW_EX_STYLE, style: u32, (y, h): (i32, i32), id: i32| {
         let (x, w) = match id {
-            ID_SEND => (WIDTH - 112, 100),
-            ID_NOTE => (12, WIDTH - 136),
+            ID_SEND | ID_SAVE => (12, 104),
+            ID_ABOUT_SEND | ID_ABOUT_SAVE => (128, WIDTH - 140),
             _ => (12, WIDTH - 24),
         };
         let style = WS_CHILD | WS_VISIBLE | WINDOW_STYLE(style);
@@ -136,13 +147,26 @@ unsafe fn run(details: &str, over: Option<HWND>) {
     child(w!("STATIC"), QUESTION, plain, 0, (10, 34), ID_QUESTION);
     let answer = child(w!("EDIT"), "", WS_EX_CLIENTEDGE, edit_style, (48, 84), ID_ANSWER);
     SendMessageW(answer, EM_SETLIMITTEXT, Some(WPARAM(send::MAX_ANSWER)), None);
-    child(w!("STATIC"), "Also sent. You can change or delete any line:", plain, 0, (142, 18), ID_DETAILS_TITLE);
-    let edit = child(w!("EDIT"), "", WS_EX_CLIENTEDGE, edit_style, (162, height - 262), ID_DETAILS);
+    child(
+        w!("STATIC"),
+        "Also in the report. You can change or delete any line:",
+        plain,
+        0,
+        (142, 18),
+        ID_DETAILS_TITLE,
+    );
+    let edit = child(w!("EDIT"), "", WS_EX_CLIENTEDGE, edit_style, (162, height - 332), ID_DETAILS);
     SendMessageW(edit, EM_SETLIMITTEXT, Some(WPARAM(send::MAX_TEXT - 4 * send::MAX_ANSWER)), None);
     let _ = SetWindowTextW(edit, &wide(details));
-    child(w!("STATIC"), PRIVACY, plain, 0, (height - 94, 50), -1);
-    child(w!("STATIC"), "Nothing has been sent yet.", plain, 0, (height - 32, 20), ID_NOTE);
-    child(w!("BUTTON"), "Send", plain, WS_TABSTOP.0, (height - 38, 28), ID_SEND);
+    // The two choices, each with what it does next to it.
+    let button = |text, y, id| child(w!("BUTTON"), text, plain, WS_TABSTOP.0, (y, 28), id);
+    if send::configured() {
+        button("Send", height - 156, ID_SEND);
+        child(w!("STATIC"), ABOUT_SEND, plain, 0, (height - 158, 50), ID_ABOUT_SEND);
+    }
+    button("Save as file", height - 94, ID_SAVE);
+    child(w!("STATIC"), ABOUT_SAVE, plain, 0, (height - 96, 50), ID_ABOUT_SAVE);
+    child(w!("STATIC"), START_NOTE, plain, 0, (height - 32, 20), ID_NOTE);
     let _ = ShowWindow(hwnd, SW_SHOWNORMAL);
     let _ = SetForegroundWindow(hwnd);
     let _ = SetFocus(Some(answer));
@@ -189,18 +213,34 @@ unsafe fn ask(hwnd: HWND, question: PCWSTR) -> bool {
     MessageBoxW(Some(hwnd), question, TITLE, MB_YESNO | MB_ICONQUESTION | MB_DEFBUTTON2) == IDYES
 }
 
-/// Send the texts as they now stand, on another thread: a slow connection must not freeze the window.
-unsafe fn start_sending(hwnd: HWND) {
+/// The report as the texts now stand. Asks first when nothing says what doesn't work; `None`: the user
+/// wants to write it.
+unsafe fn report(hwnd: HWND) -> Option<String> {
     let answer = text(hwnd, ID_ANSWER);
-    if answer.trim().is_empty() {
-        let question =
-            w!("You haven't written what doesn't work. Without that, the report helps much less.\n\nSend it anyway?");
-        if !ask(hwnd, question) {
-            let _ = SetFocus(Some(control(hwnd, ID_ANSWER)));
-            return;
-        }
+    let question =
+        w!("You haven't written what doesn't work. Without that, the report helps much less.\n\nContinue anyway?");
+    if answer.trim().is_empty() && !ask(hwnd, question) {
+        let _ = SetFocus(Some(control(hwnd, ID_ANSWER)));
+        return None;
     }
-    let report = send::compose(&answer, &text(hwnd, ID_DETAILS));
+    Some(send::compose(&answer, &text(hwnd, ID_DETAILS)))
+}
+
+unsafe fn save(hwnd: HWND) {
+    let Some(report) = report(hwnd) else { return };
+    match save_report(&report.replace('\n', "\r\n")) {
+        Ok(name) => {
+            crate::log::line("report saved");
+            SetWindowLongPtrW(hwnd, GWLP_USERDATA, SAVED);
+            set_text(hwnd, ID_NOTE, &format!("Saved as {name}. Explorer shows the file. Nothing was sent."));
+        }
+        Err(e) => set_text(hwnd, ID_NOTE, &format!("Not saved: {e}")),
+    }
+}
+
+/// Send the report on another thread: a slow connection must not freeze the window.
+unsafe fn start_sending(hwnd: HWND) {
+    let Some(report) = report(hwnd) else { return };
     lock(hwnd, true);
     set_text(hwnd, ID_NOTE, "Sending...");
     // HWND is not Send; pass the raw value.
@@ -215,12 +255,14 @@ unsafe fn start_sending(hwnd: HWND) {
     });
 }
 
-/// While sending, neither the texts nor the button can be used.
+/// While sending, neither the texts nor the buttons can be used.
 unsafe fn lock(hwnd: HWND, on: bool) {
     for id in [ID_ANSWER, ID_DETAILS] {
         SendMessageW(control(hwnd, id), EM_SETREADONLY, Some(WPARAM(usize::from(on))), None);
     }
-    let _ = EnableWindow(control(hwnd, ID_SEND), !on);
+    for id in [ID_SEND, ID_SAVE] {
+        let _ = EnableWindow(control(hwnd, id), !on);
+    }
 }
 
 unsafe fn on_sent(hwnd: HWND, result: Result<String, String>) {
@@ -239,6 +281,9 @@ unsafe fn on_sent(hwnd: HWND, result: Result<String, String>) {
             set_text(hwnd, ID_DETAILS, &sent);
             set_text(hwnd, ID_NOTE, &format!("Sent. Your code: {code}"));
             set_text(hwnd, ID_SEND, "Close");
+            for id in [ID_ABOUT_SEND, ID_SAVE, ID_ABOUT_SAVE] {
+                let _ = ShowWindow(control(hwnd, id), SW_HIDE);
+            }
             SetWindowLongPtrW(hwnd, GWLP_USERDATA, SENT);
             let _ = EnableWindow(control(hwnd, ID_SEND), true);
             let _ = SetFocus(Some(control(hwnd, ID_SEND)));
@@ -252,22 +297,31 @@ unsafe fn on_sent(hwnd: HWND, result: Result<String, String>) {
 }
 
 unsafe extern "system" fn proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
-    let sent = GetWindowLongPtrW(hwnd, GWLP_USERDATA) == SENT;
+    let state = GetWindowLongPtrW(hwnd, GWLP_USERDATA);
     match msg {
         // Low word: the control's id, high word 0: clicked.
+        WM_COMMAND if wp.0 == ID_SAVE as usize => {
+            save(hwnd);
+            LRESULT(0)
+        }
         WM_COMMAND if wp.0 == ID_SEND as usize => {
-            if sent {
+            if state == SENT {
                 let _ = DestroyWindow(hwnd);
             } else {
                 start_sending(hwnd);
             }
             LRESULT(0)
         }
+        // Changed after saving: closing would lose something again.
+        WM_COMMAND if wp.0 >> 16 == EN_CHANGE && state == SAVED => {
+            SetWindowLongPtrW(hwnd, GWLP_USERDATA, 0);
+            LRESULT(0)
+        }
         // Escape (IDCANCEL) must not throw away what was typed.
         WM_COMMAND => LRESULT(0),
         WM_CLOSE => {
-            let typed = !sent && !text(hwnd, ID_ANSWER).trim().is_empty();
-            if !typed || ask(hwnd, w!("Close without sending? What you wrote will be lost.")) {
+            let typed = state == 0 && !text(hwnd, ID_ANSWER).trim().is_empty();
+            if !typed || ask(hwnd, w!("Close without sending or saving? What you wrote will be lost.")) {
                 let _ = DestroyWindow(hwnd);
             }
             LRESULT(0)

@@ -282,7 +282,7 @@ rusty-predator.exe                  open the window (and the tray icon)
 rusty-predator.exe --hidden         start in the tray only
 rusty-predator.exe --toggle         show or hide a running instance, or start with the window open
 rusty-predator.exe --status FILE    write a read-only hardware report to FILE
-rusty-predator.exe --detect FILE    write the support report (see below) to FILE
+rusty-predator.exe --detect FILE    write a report (see "Report a problem") to FILE
 ```
 
 Only one instance runs at a time. Starting it again brings the running one to the front.
@@ -292,12 +292,26 @@ raw firmware values. Run it from a command prompt in the Rusty Predator folder a
 administrator prompt. The prompt returns at once; the report appears in FILE a moment later.
 Attach it when reporting a problem or a new laptop model.
 
-## Support report
+## Report a problem
+**Report a problem** at the bottom of the window (also in the tray menu) opens a window with
+everything needed to fix a problem or support your laptop. Collecting it only reads; nothing is
+written to the firmware.
+1. Write at the top what doesn't work: the app can't see a key that stays dark or hear a fan.
+2. Below is the rest of the report. Change or delete any line you don't want to share.
+3. Choose one of the two buttons:
 
-The **Support report** button at the bottom of the window (also in the tray menu, and
-`--detect FILE`) puts everything needed to fix a problem or support your laptop into one file:
-- a few questions at the top. **Please answer them and save the file:** the app can't see a key that
-  stays dark or hear a fan;
+| | Send | Save as file |
+|---|---|---|
+| What happens | It goes straight to the developer, encrypted | It stays on your PC, and Explorer shows the file |
+| Who can read it | Only the developer | Whoever you give the file to; everyone, if you attach it to an issue on GitHub |
+| You need | Internet | Nothing (for an issue: a GitHub account) |
+| Do you get an answer? | No, it doesn't say who you are | Yes, in the issue |
+
+After **Send** you get a code, such as `K7F2-9QXD`. If you want an answer after all,
+[open an issue](https://github.com/yavicosod/rusty-predator/issues) and write the code in it.
+**Save as file** writes `%APPDATA%\RustyPredator\support-<model>.txt`.
+
+**What is in the report**
 - the Rusty Predator version and the Windows version;
 - the names of the laptop, board, processor and graphics chips, and running programs that also
   control fans, lights or power (such as PredatorSense);
@@ -308,28 +322,14 @@ The **Support report** button at the bottom of the window (also in the tray menu
 - what the USB lights and keyboard say they can do, Acer's hardware tables and the list of methods
   the firmware has;
 - your `settings.ini`;
-- the newest part of the [log](#log).
+- the newest 64 KB of the [log](#log).
 
-The file lands in `%APPDATA%\RustyPredator\support-<model>.txt` and Explorer opens with it
-selected. Send that file to whoever gave you Rusty Predator, or attach it to an issue. Making it
-only reads; nothing is written to the firmware. It contains no serial numbers and no personal
-data besides what you type in: your settings and the log are in it, where your user folder is written as
-`%USERPROFILE%`.
+`--detect FILE` writes the same to FILE, with a longer log that has real dates and times.
 
 On a laptop without Acer's gaming interface the app can't start. It then offers to make this report.
 
-### Send report
-**Send report** (next to Support report and in the tray menu) sends the report straight to the
-developer. Nothing is ever sent by itself.
-1. Write at the top what doesn't work. Everything else that would be sent is shown below; change or
-   delete any line you don't want to share.
-2. Click **Send** there. You get a code, such as `K7F2-9QXD`.
-3. The developer can't answer you, because the report doesn't say who you are. If you want an answer,
-   [open an issue](https://github.com/yavicosod/rusty-predator/issues) and write the code in it.
-
 **Privacy**
-- **What is sent:** the support report above, with only the newest 64 KB of the log. Dates and times are
-  replaced by the seconds since the app's start.
+- **What is sent or saved:** exactly what the window shows. Dates and times in the log are replaced by the seconds since the app's start.
 - **What isn't:** your name, Windows account, serial numbers or any ID of your laptop. Your model,
   settings and typed answers are in it, so don't type anything that tells who you are.
 - **Who can read it:** only the developer. The report is encrypted on your PC before it is sent.

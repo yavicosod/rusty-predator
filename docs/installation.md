@@ -163,7 +163,7 @@ Your settings carry over: the first start moves `%APPDATA%\PredatorLite` to
 2. Set both fan groups to **Auto** if they aren't, then right-click the tray icon and choose
    **Exit**. The firmware keeps the last fan mode after the app is gone.
 3. Delete the Rusty Predator folder and `%APPDATA%\RustyPredator`, which holds `settings.ini`,
-   `eco_prev_plan` while Eco is on, the log and any support reports.
+   `eco_prev_plan` while Eco is on, the log and any saved reports.
 4. If you ever used Eco mode, remove its power plan.
    - **Control Panel:** Control Panel > Power Options, select another plan first, then delete
      **Rusty Predator Eco** (or **Predator Lite Eco**, if you last used Eco before the rename).

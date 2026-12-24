@@ -1,6 +1,6 @@
 # The mailbox for support reports
 A small [Cloudflare Worker](https://developers.cloudflare.com/workers/) that takes the reports sent
-with **Send report**. It stores each one for 90 days under a random code. Everything it does is in
+with **Report a problem** > **Send**. It stores each one for 90 days under a random code. Everything it does is in
 [`worker.js`](worker.js).
 
 - **It can't read reports.** The app encrypts them for the developer's public key (a libsodium sealed
@@ -22,7 +22,7 @@ Needs [Node.js](https://nodejs.org) and a free Cloudflare account. In this folde
 3. From the main folder, `cargo run --example reports -- keygen <file outside this repository>` makes
    the key pair. **Keep a copy of that file and never publish it.** Without it no report can be opened.
 4. Put the address and the public key into `MAILBOX` and `DEVELOPER_KEY` in `src/send.rs`. The
-   **Send report** button appears once both are set.
+   **Send** button appears once both are set.
 
 ## Reading reports
 `cargo run --example reports -- fetch <key file> <folder>` downloads the new reports and decrypts them
