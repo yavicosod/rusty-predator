@@ -99,7 +99,8 @@ reads.
    are detected but behave differently.
    If the firmware answers for something the laptop doesn't have, or needs another call, add the
    model to `models::MODELS` with the matching `Quirk`, and to
-   [supported-laptops.md](supported-laptops.md) (a test compares the two). Prefer a check that works
+   [supported-laptops.md](supported-laptops.md) and [test-status.md](test-status.md) (tests compare
+   them). Prefer a check that works
    on every model over a quirk. A quirk that hides something needs one source. One that writes
    something new needs Acer's code and an independent tool, and stays behind Experimental.
 3. **Recalibrate the fans if needed.** The fan duty table in `protocol.rs` was measured on a

@@ -7,6 +7,7 @@ functions it doesn't have, and some models need a different call. Those differen
 **Only the PT515-51 was tested.** Everything else comes from Acer's own per-model files, BIOS
 images, and the user reports of other tools (the Linux `acer-wmi` driver, Linuwu-Sense, OpenSense,
 PreySense). The last line of the window's System group says how well your laptop is known.
+To look up one model, see the [test status of every model](test-status.md).
 
 | How well known | Meaning |
 | --- | --- |

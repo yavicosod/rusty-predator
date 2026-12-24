@@ -460,6 +460,23 @@ mod tests {
     }
 
     #[test]
+    fn the_test_status_page_matches_the_table() {
+        let page = include_str!("../docs/test-status.md");
+        for m in MODELS {
+            let row = match m.evidence {
+                Evidence::Tested => "✅ **Tested** | Used on it",
+                Evidence::Reviewed => "Not tested yet | Its BIOS",
+                Evidence::Reported => "Not tested yet | Other tools",
+                Evidence::Listed => "Not tested yet | Acer's software",
+                Evidence::Unknown => unreachable!("not in the table"),
+            };
+            for code in m.codes {
+                assert!(page.contains(&format!("| {code} | {row} |")), "{code}");
+            }
+        }
+    }
+
+    #[test]
     fn describes_what_is_known() {
         let pt515 = "Predator PT515-51: tested; 4 quirks handled";
         assert_eq!(find("Predator PT515-51", false).describe("Predator PT515-51"), pt515);
