@@ -318,6 +318,26 @@ data besides what you type in: your settings and the log are in it, where your u
 
 On a laptop without Acer's gaming interface the app can't start. It then offers to make this report.
 
+### Send report
+**Send report** (next to Support report and in the tray menu) sends the report straight to the
+developer. Nothing is ever sent by itself.
+1. Write at the top what doesn't work. Everything else that would be sent is shown below; change or
+   delete any line you don't want to share.
+2. Click **Send** there. You get a code, such as `K7F2-9QXD`.
+3. The developer can't answer you, because the report doesn't say who you are. If you want an answer,
+   [open an issue](https://github.com/yavicosod/rusty-predator/issues) and write the code in it.
+
+**Privacy**
+- **What is sent:** the support report above, with only the newest 64 KB of the log. Dates and times are
+  replaced by the seconds since the app's start.
+- **What isn't:** your name, Windows account, serial numbers or any ID of your laptop. Your model,
+  settings and typed answers are in it, so don't type anything that tells who you are.
+- **Who can read it:** only the developer. The report is encrypted on your PC before it is sent.
+- **Where it goes:** to a [mailbox](../mailbox/README.md) at Cloudflare, which deletes it after 90 days.
+  The developer may keep a decrypted copy until the problem is solved.
+- **Your IP address:** Cloudflare sees it while you send, as every website does. It isn't stored with
+  the report and the developer never sees it.
+
 ## Troubleshooting
 
 ### Log

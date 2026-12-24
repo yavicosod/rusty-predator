@@ -269,7 +269,7 @@ fn smbios_section(table: &[u8]) -> String {
 }
 
 /// For the person who sends the report: what they saw is the one thing it can't find out.
-const QUESTIONS: &str = "PLEASE FILL IN (type here, then save this file)
+pub(crate) const QUESTIONS: &str = "PLEASE FILL IN (type here, then save this file)
 What doesn't work, and what happens instead?
 >
 Which key, light or fan does it concern, and what did you click?

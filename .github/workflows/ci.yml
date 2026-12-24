@@ -18,6 +18,8 @@ jobs:
         run: cargo fmt --check
       - name: Test
         run: cargo test
+      - name: Test the mailbox
+        run: node --test mailbox/worker.test.mjs
       - name: Clippy
         # The groups are also set in Cargo.toml; naming them here keeps CI strict on its own.
         run: cargo clippy --all-targets -- -W clippy::perf -W clippy::pedantic -W clippy::style -W clippy::complexity -D warnings

@@ -13,6 +13,7 @@
 //! - `gui`: the Win32 window and tray icon; `status_report`: `--status`.
 //! - `hid`: Acer's HID lighting devices (per-key keyboards, Darfon lights, EC zones).
 //! - `system`: small Windows helpers (System32 programs, power status).
+//! - `send`: anonymises, encrypts and sends a support report; `send_window`: its window.
 //! - `log`: the always-on log file that goes into support reports.
 
 pub mod controller;
@@ -23,6 +24,8 @@ pub mod hid;
 pub mod log;
 pub mod models;
 pub mod protocol;
+pub mod send;
+pub mod send_window;
 pub mod settings;
 pub mod smbios;
 pub mod status_report;

@@ -28,7 +28,7 @@ jobs:
         shell: pwsh
         run: |
           New-Item -ItemType Directory dist/rusty-predator | Out-Null
-          Copy-Item target/release/rusty-predator.exe, README.md, LICENSE dist/rusty-predator/
+          Copy-Item target/release/rusty-predator.exe, README.md, LICENSE, THIRD-PARTY-LICENSES dist/rusty-predator/
           Copy-Item tools dist/rusty-predator/tools -Recurse
           Compress-Archive -Path dist/rusty-predator/* -DestinationPath rusty-predator.zip
       - uses: softprops/action-gh-release@v2

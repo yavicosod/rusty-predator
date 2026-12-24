@@ -38,10 +38,11 @@ use windows::Win32::Foundation::{
 };
 use windows::Win32::Graphics::Gdi::{
     CreateBitmap, CreateCompatibleBitmap, CreateCompatibleDC, CreateFontIndirectW, CreateFontW, CreateSolidBrush,
-    DeleteDC, DeleteObject, DrawEdge, DrawFocusRect, DrawTextW, FillRect, GetDC, GetSysColor, GetSysColorBrush,
-    InflateRect, InvalidateRect, ReleaseDC, SelectObject, SetBkMode, SetTextColor, ANTIALIASED_QUALITY, BF_ADJUST,
-    BF_RECT, CLIP_DEFAULT_PRECIS, COLOR_BTNFACE, COLOR_GRAYTEXT, DEFAULT_CHARSET, DT_CENTER, DT_SINGLELINE, DT_VCENTER,
-    EDGE_RAISED, EDGE_SUNKEN, FW_HEAVY, HDC, HFONT, OUT_DEFAULT_PRECIS, TRANSPARENT,
+    DeleteDC, DeleteObject, DrawEdge, DrawFocusRect, DrawTextW, FillRect, GetDC, GetMonitorInfoW, GetSysColor,
+    GetSysColorBrush, InflateRect, InvalidateRect, MonitorFromWindow, ReleaseDC, SelectObject, SetBkMode, SetTextColor,
+    UpdateWindow, ANTIALIASED_QUALITY, BF_ADJUST, BF_RECT, CLIP_DEFAULT_PRECIS, COLOR_BTNFACE, COLOR_GRAYTEXT,
+    DEFAULT_CHARSET, DT_CENTER, DT_SINGLELINE, DT_VCENTER, EDGE_RAISED, EDGE_SUNKEN, FW_HEAVY, HDC, HFONT, MONITORINFO,
+    MONITOR_DEFAULTTONEAREST, MONITOR_DEFAULTTOPRIMARY, OUT_DEFAULT_PRECIS, TRANSPARENT,
 };
 use windows::Win32::System::Com::{CoInitializeEx, COINIT_MULTITHREADED};
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
@@ -65,18 +66,18 @@ use windows::Win32::UI::WindowsAndMessaging::{
     AdjustWindowRectEx, AllowSetForegroundWindow, AppendMenuW, BringWindowToTop, CreateIconIndirect, CreatePopupMenu,
     CreateWindowExW, DefWindowProcW, DestroyIcon, DestroyMenu, DestroyWindow, DispatchMessageW, FindWindowW,
     GetCursorPos, GetDlgCtrlID, GetDlgItem, GetForegroundWindow, GetMessageW, GetWindow, GetWindowLongPtrW,
-    GetWindowTextW, GetWindowThreadProcessId, IsDialogMessageW, IsIconic, IsWindow, IsWindowVisible, KillTimer,
-    LoadCursorW, MessageBoxW, PostMessageW, PostQuitMessage, RegisterClassExW, RegisterWindowMessageW, SendMessageW,
-    SetForegroundWindow, SetTimer, SetWindowLongPtrW, SetWindowPos, SetWindowTextW, ShowWindow, SwitchToThisWindow,
-    SystemParametersInfoW, TrackPopupMenu, TranslateMessage, ASFW_ANY, CW_USEDEFAULT, GWLP_USERDATA, GW_OWNER, HICON,
-    HMENU, ICONINFO, IDC_ARROW, IDNO, IDYES, MB_DEFBUTTON2, MB_ICONERROR, MB_ICONQUESTION, MB_OK, MB_YESNO,
-    MB_YESNOCANCEL, MF_CHECKED, MF_SEPARATOR, MF_STRING, MF_UNCHECKED, MSG, NONCLIENTMETRICSW, RI_KEY_BREAK, RI_KEY_E0,
-    SIZE_MINIMIZED, SIZE_RESTORED, SPI_GETNONCLIENTMETRICS, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOZORDER, SW_HIDE,
-    SW_SHOWNORMAL, SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS, TPM_RIGHTBUTTON, WINDOW_EX_STYLE, WINDOW_STYLE, WM_APP,
-    WM_APPCOMMAND, WM_CLOSE, WM_COMMAND, WM_CONTEXTMENU, WM_CTLCOLORSTATIC, WM_DESTROY, WM_DRAWITEM, WM_ENDSESSION,
-    WM_HSCROLL, WM_INPUT, WM_LBUTTONDBLCLK, WM_LBUTTONUP, WM_POWERBROADCAST, WM_RBUTTONUP, WM_SETFONT, WM_SIZE,
-    WM_TIMER, WM_USER, WNDCLASSEXW, WS_CAPTION, WS_CHILD, WS_GROUP, WS_MINIMIZEBOX, WS_OVERLAPPED, WS_SYSMENU,
-    WS_TABSTOP, WS_VISIBLE, WS_VSCROLL,
+    GetWindowRect, GetWindowTextW, GetWindowThreadProcessId, IsDialogMessageW, IsIconic, IsWindow, IsWindowVisible,
+    KillTimer, LoadCursorW, MessageBoxW, PostMessageW, PostQuitMessage, RegisterClassExW, RegisterWindowMessageW,
+    SendMessageW, SetForegroundWindow, SetTimer, SetWindowLongPtrW, SetWindowPos, SetWindowTextW, ShowWindow,
+    SwitchToThisWindow, SystemParametersInfoW, TrackPopupMenu, TranslateMessage, ASFW_ANY, CW_USEDEFAULT,
+    GWLP_USERDATA, GW_CHILD, GW_OWNER, HICON, HMENU, ICONINFO, IDC_ARROW, IDNO, IDYES, MB_DEFBUTTON2, MB_ICONERROR,
+    MB_ICONQUESTION, MB_OK, MB_YESNO, MB_YESNOCANCEL, MF_CHECKED, MF_SEPARATOR, MF_STRING, MF_UNCHECKED, MSG,
+    NONCLIENTMETRICSW, RI_KEY_BREAK, RI_KEY_E0, SIZE_MINIMIZED, SIZE_RESTORED, SPI_GETNONCLIENTMETRICS, SWP_NOACTIVATE,
+    SWP_NOMOVE, SWP_NOZORDER, SW_HIDE, SW_SHOWNORMAL, SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS, TPM_RIGHTBUTTON,
+    WINDOW_EX_STYLE, WINDOW_STYLE, WM_APP, WM_APPCOMMAND, WM_CLOSE, WM_COMMAND, WM_CONTEXTMENU, WM_CTLCOLORSTATIC,
+    WM_DESTROY, WM_DRAWITEM, WM_ENDSESSION, WM_HSCROLL, WM_INPUT, WM_LBUTTONDBLCLK, WM_LBUTTONUP, WM_POWERBROADCAST,
+    WM_RBUTTONUP, WM_SETFONT, WM_SIZE, WM_TIMER, WM_USER, WNDCLASSEXW, WS_CAPTION, WS_CHILD, WS_GROUP, WS_MINIMIZEBOX,
+    WS_OVERLAPPED, WS_SYSMENU, WS_TABSTOP, WS_VISIBLE, WS_VSCROLL,
 };
 
 /// Window class; a second instance finds the running one by it.
@@ -110,6 +111,7 @@ const ID_KB_COLOR: i32 = 144;
 const ID_SENSOR: i32 = 150; // + index in Sensor::ALL
 const ID_STATUS: i32 = 160;
 const ID_DETECT: i32 = 161;
+const ID_SEND_REPORT: i32 = 162;
 const ID_OP_MODE: i32 = 170;
 const ID_BATTERY_LIMIT: i32 = 171;
 const ID_LOGO_EFFECT: i32 = 172;
@@ -138,6 +140,7 @@ const IDM_TURBO_BUTTON: usize = 203;
 const IDM_ECO: usize = 204;
 const IDM_BALANCED: usize = 205;
 const IDM_DETECT: usize = 206;
+const IDM_SEND_REPORT: usize = 207;
 
 /// Tray icon callback (mouse message in the low word of lParam).
 const WM_APP_TRAY: u32 = WM_APP + 1;
@@ -251,10 +254,12 @@ struct App {
     per_key_light: usize,
     /// The colours it shows; they go into the settings when applied.
     per_key_colors: Vec<Rgb>,
+    /// While the window is built: how far right the current column starts.
+    column_x: i32,
 }
 
 /// UTF-16 string for Win32 calls.
-fn wide(s: &str) -> HSTRING {
+pub(crate) fn wide(s: &str) -> HSTRING {
     HSTRING::from(s)
 }
 
@@ -319,6 +324,8 @@ const CLIENT_W: i32 = 460;
 const GROUP_X: i32 = 8;
 const GROUP_W: i32 = 444;
 const ROW_X: i32 = 20;
+/// From one column of groups to the next.
+const COLUMN: i32 = GROUP_W + GROUP_X;
 /// Right end of the rows, as far from the window's edge as their left end.
 const ROW_END: i32 = CLIENT_W - ROW_X;
 /// Width of the Support report button.
@@ -384,6 +391,24 @@ fn pack_row(x0: i32, items: &[(i32, bool)]) -> Vec<i32> {
             at
         })
         .collect()
+}
+
+/// Group boxes of the main window.
+const GROUPS: usize = 6;
+
+/// The number of the first group of the second column, so that the taller column is as short as
+/// possible. `ends`: where the first group starts, then where each one ends, in one column.
+fn best_split(ends: &[i32]) -> usize {
+    let last = ends.len() - 1;
+    (1..last).min_by_key(|&i| (ends[i] - ends[0]).max(ends[last] - ends[i])).unwrap_or(last)
+}
+
+/// The part of the screen with most of `window` (or of the main screen) that the taskbar leaves free.
+pub(crate) unsafe fn work_area(window: Option<HWND>) -> Option<RECT> {
+    let default = if window.is_some() { MONITOR_DEFAULTTONEAREST } else { MONITOR_DEFAULTTOPRIMARY };
+    let mut screen = MONITORINFO { cbSize: size_u32::<MONITORINFO>(), ..Default::default() };
+    let monitor = MonitorFromWindow(window.unwrap_or_default(), default);
+    GetMonitorInfoW(monitor, &raw mut screen).as_bool().then_some(screen.rcWork)
 }
 
 /// Height of a row: its tallest shown control, 0 when nothing in it is shown.
@@ -574,7 +599,7 @@ impl App {
     /// Create a child control at a 96-DPI position, with the dialog font.
     #[allow(clippy::too_many_arguments, reason = "mirrors CreateWindowExW: class, text, style, rectangle, id")]
     unsafe fn child(&self, class: PCWSTR, text: &str, style: u32, x: i32, y: i32, w: i32, h: i32, id: i32) -> HWND {
-        self.child_of(self.hwnd, class, text, style, (x, y, w, h), id)
+        self.child_of(self.hwnd, class, text, style, (self.column_x + x, y, w, h), id)
     }
 
     /// `child` in another parent window (the per-key window); `rect` is x, y, w, h.
@@ -715,35 +740,85 @@ impl App {
         bottom + GAP_Y
     }
 
-    /// Create every control, one group box at a time, showing only what this laptop has, and size
-    /// the window to fit.
+    /// Create every control, showing only what this laptop has, and size the window to fit: one column
+    /// of groups, or two when one is taller than the screen.
     unsafe fn build(&mut self) {
-        let caps = self.ctl.caps.clone();
-        let mut y = GAP_Y;
-        y = self.build_monitoring(&caps, y);
-        y = self.build_fans(&caps, y);
-        y = self.build_performance(&caps, y);
-        y = self.build_keyboard(&caps, y);
-        y = self.build_lighting(&caps, y);
-        y = self.build_system(&caps, y);
-        // Status line and the read-only Detect button (writes a full feature report).
-        let bottom = self.row(
-            y,
-            &[
-                Ctl { kind: Kind::Label(""), id: ID_STATUS, w: STATUS_W, show: true },
-                Ctl { kind: Kind::Button("Support report"), id: ID_DETECT, w: DETECT_W, show: true },
-            ],
-        );
-        // Below the last row, the same space as below a group's.
-        self.fit_window(bottom - GAP_Y + GROUP_BOTTOM);
+        let ends = self.build_groups(usize::MAX);
+        let (mut width, mut height) = (CLIENT_W, ends[ends.len() - 1]);
+        if work_area(Some(self.hwnd)).is_some_and(|work| self.outer_size(width, height).1 > work.bottom - work.top) {
+            while let Ok(old) = GetWindow(self.hwnd, GW_CHILD) {
+                let _ = DestroyWindow(old);
+            }
+            let ends = self.build_groups(best_split(&ends[..ends.len() - 1]));
+            (width, height) = (CLIENT_W + COLUMN, ends[ends.len() - 1]);
+        }
+        self.fit_window(width, height);
     }
 
-    /// Resize the window so its client area is `CLIENT_W` x `height` (96-DPI pixels).
-    unsafe fn fit_window(&self, height: i32) {
-        let mut rc = RECT { left: 0, top: 0, right: self.px(CLIENT_W), bottom: self.px(height) };
+    /// Create the group boxes, from number `split` on in a second column, and below them the status line
+    /// and the report buttons. Returns where the first group starts, where each one ends and the height
+    /// of it all.
+    unsafe fn build_groups(&mut self, split: usize) -> Vec<i32> {
+        let caps = self.ctl.caps.clone();
+        let mut ends = vec![GAP_Y];
+        let (mut y, mut lowest) = (GAP_Y, GAP_Y);
+        for i in 0..GROUPS {
+            if i == split {
+                (y, self.column_x) = (GAP_Y, COLUMN);
+            }
+            y = match i {
+                0 => self.build_monitoring(&caps, y),
+                1 => self.build_fans(&caps, y),
+                2 => self.build_performance(&caps, y),
+                3 => self.build_keyboard(&caps, y),
+                4 => self.build_lighting(&caps, y),
+                _ => self.build_system(&caps, y),
+            };
+            ends.push(y);
+            lowest = lowest.max(y);
+        }
+        self.column_x = 0;
+        let send = crate::send::configured();
+        let columns = if split < GROUPS { COLUMN } else { 0 };
+        let status = |w| Ctl { kind: Kind::Label(""), id: ID_STATUS, w, show: true };
+        let save = Ctl { kind: Kind::Button("Support report"), id: ID_DETECT, w: DETECT_W, show: true };
+        let send_button = Ctl { kind: Kind::Button("Send report"), id: ID_SEND_REPORT, w: DETECT_W, show: send };
+        let beside = if send { STATUS_W - DETECT_W - GAP_X } else { STATUS_W };
+        let bottom = if send && columns == 0 {
+            // Next to two buttons the status line would be too short.
+            let next = self.row(lowest, &[status(ROW_END - ROW_X)]);
+            let space = Ctl { kind: Kind::Label(""), id: -1, w: beside, show: true };
+            self.row(next, &[space, save, send_button])
+        } else {
+            self.row(lowest, &[status(beside + columns), save, send_button])
+        };
+        // Below the last row, the same space as below a group's.
+        ends.push(bottom - GAP_Y + GROUP_BOTTOM);
+        ends
+    }
+
+    /// Size in pixels of the window around a client area of `width` x `height` (96-DPI pixels).
+    unsafe fn outer_size(&self, width: i32, height: i32) -> (i32, i32) {
+        let mut rc = RECT { left: 0, top: 0, right: self.px(width), bottom: self.px(height) };
         let _ = AdjustWindowRectEx(&raw mut rc, MAIN_STYLE, false, WINDOW_EX_STYLE(0));
-        let flags = SWP_NOMOVE | SWP_NOZORDER | SWP_NOACTIVATE;
-        let _ = SetWindowPos(self.hwnd, None, 0, 0, rc.right - rc.left, rc.bottom - rc.top, flags);
+        (rc.right - rc.left, rc.bottom - rc.top)
+    }
+
+    /// Resize the window so its client area is `width` x `height` (96-DPI pixels), and keep it on the
+    /// screen: Windows chose its place before the size was known.
+    unsafe fn fit_window(&self, width: i32, height: i32) {
+        let (w, h) = self.outer_size(width, height);
+        let mut at = RECT::default();
+        let mut flags = SWP_NOZORDER | SWP_NOACTIVATE;
+        let (mut x, mut y) = (0, 0);
+        match work_area(Some(self.hwnd)) {
+            Some(work) if GetWindowRect(self.hwnd, &raw mut at).is_ok() => {
+                x = at.left.min(work.right - w).max(work.left);
+                y = at.top.min(work.bottom - h).max(work.top);
+            }
+            _ => flags |= SWP_NOMOVE,
+        }
+        let _ = SetWindowPos(self.hwnd, None, x, y, w, h, flags);
     }
 
     /// One label per sensor that answers, three per row.
@@ -1474,6 +1549,9 @@ impl App {
         }
         let _ = AppendMenuW(menu, MF_SEPARATOR, 0, None);
         let _ = AppendMenuW(menu, MF_STRING, IDM_DETECT, w!("Support report"));
+        if crate::send::configured() {
+            let _ = AppendMenuW(menu, MF_STRING, IDM_SEND_REPORT, w!("Send report..."));
+        }
         let _ = AppendMenuW(menu, MF_STRING, IDM_EXIT, w!("Exit"));
         let mut pt = POINT::default();
         let _ = GetCursorPos(&raw mut pt);
@@ -1605,6 +1683,15 @@ impl App {
         }
     }
 
+    /// Open the Send report window with a fresh report. Nothing is sent before the user clicks Send there.
+    unsafe fn send_report(&mut self) {
+        // Collecting it takes a second or two.
+        self.set_status("Preparing the report...");
+        let _ = UpdateWindow(item(self.hwnd, ID_STATUS));
+        crate::send_window::open(&status_report::support_report(self.ctl.ec_hid.as_ref()), Some(self.hwnd));
+        self.set_status("The report is in its own window. Nothing is sent before you click Send there.");
+    }
+
     /// Turbo from the window's button or the tray menu.
     unsafe fn toggle_turbo(&mut self) {
         let r = self.ctl.toggle_turbo();
@@ -1683,6 +1770,7 @@ impl App {
                 self.done(r, if on { "Win key on" } else { "Win key locked (Windows and Menu keys off)" });
             }
             ID_DETECT if code == BN_CLICKED_ => self.detect_features(),
+            ID_SEND_REPORT if code == BN_CLICKED_ => self.send_report(),
             ID_BOOT if code == BN_CLICKED_ => {
                 let on = self.is_checked(ID_BOOT);
                 let r = self.ctl.set_boot_animation(on);
@@ -2216,7 +2304,7 @@ const ICON_BACKGROUND: u32 = 0x0020_1C1A;
 
 /// Draw the app icon (a cyan "P" on near-black) at `size` x `size` pixels; no icon resource
 /// is needed.
-unsafe fn make_icon(size: i32) -> HICON {
+pub(crate) unsafe fn make_icon(size: i32) -> HICON {
     let screen = GetDC(None);
     let dc = CreateCompatibleDC(Some(screen));
     let color = CreateCompatibleBitmap(screen, size, size);
@@ -2271,6 +2359,7 @@ impl App {
             IDM_ECO => self.toggle_eco(),
             IDM_BALANCED => self.toggle_balanced(),
             IDM_DETECT => self.detect_features(),
+            IDM_SEND_REPORT => self.send_report(),
             IDM_TURBO_BUTTON => {
                 self.ctl.settings.turbo_button = !self.ctl.settings.turbo_button;
                 self.watch_turbo_button();
@@ -2540,9 +2629,17 @@ unsafe fn offer_support_report(why: &Error) {
         "Cannot reach the Acer gaming interface.\n\n{why}\n\nIs this an Acer gaming laptop? Then a support report \
          shows what it has instead. It only reads.\n\nCreate the report now?"
     );
-    if MessageBoxW(None, &wide(&text), &wide(TITLE), MB_YESNO | MB_ICONERROR) == IDYES {
-        if let Err(e) = save_support_report(hid::ec_hid::detect().as_ref()) {
-            error_box(&format!("Support report failed: {e}"));
+    if MessageBoxW(None, &wide(&text), &wide(TITLE), MB_YESNO | MB_ICONERROR) != IDYES {
+        return;
+    }
+    let ec = hid::ec_hid::detect();
+    if let Err(e) = save_support_report(ec.as_ref()) {
+        error_box(&format!("Support report failed: {e}"));
+    }
+    let ask = "Send the report to the developer too? You will see all of it before anything is sent.";
+    if crate::send::configured() && MessageBoxW(None, &wide(ask), &wide(TITLE), MB_YESNO | MB_ICONQUESTION) == IDYES {
+        if let Some(window) = crate::send_window::open(&status_report::support_report(ec.as_ref()), None) {
+            let _ = window.join();
         }
     }
 }
@@ -2681,7 +2778,7 @@ unsafe fn create_main_window(icon: HICON, icon_small: HICON) -> Option<(HWND, f3
 }
 
 /// The system's message-box font, used for all controls.
-unsafe fn message_font() -> HFONT {
+pub(crate) unsafe fn message_font() -> HFONT {
     let mut ncm = NONCLIENTMETRICSW { cbSize: size_u32::<NONCLIENTMETRICSW>(), ..Default::default() };
     let ncm_ptr = Some((&raw mut ncm).cast());
     let _ = SystemParametersInfoW(SPI_GETNONCLIENTMETRICS, ncm.cbSize, ncm_ptr, SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS(0));
@@ -2776,6 +2873,7 @@ pub fn run(mode: StartMode) -> i32 {
             per_key: HWND::default(),
             per_key_light: 0,
             per_key_colors: Vec::new(),
+            column_x: 0,
         }));
         let a = &mut *app;
         a.read_gpu_mode();
@@ -2842,6 +2940,7 @@ mod tests {
             ID_KB_COLOR,
             ID_STATUS,
             ID_DETECT,
+            ID_SEND_REPORT,
             ID_OP_MODE,
             ID_BATTERY_LIMIT,
             ID_LOGO_EFFECT,
@@ -2914,6 +3013,16 @@ mod tests {
         assert_eq!(row_height(&[(24, true), (28, false), (30, true)]), 30);
         assert_eq!(row_height(&[(24, false), (28, false)]), 0);
         assert_eq!(row_height(&[]), 0);
+    }
+
+    #[test]
+    fn two_columns_are_balanced() {
+        // Every group shown, then a laptop with only the first and last.
+        assert_eq!(best_split(&[6, 127, 314, 438, 634, 700, 910]), 3);
+        assert_eq!(best_split(&[6, 106, 106, 106, 106, 106, 206]), 1);
+        assert_eq!(best_split(&[6, 6, 6, 6, 6, 6, 206]), 1);
+        // The rows of the second column end inside the wider window.
+        assert_eq!(COLUMN + GROUP_X + GROUP_W + GROUP_X, CLIENT_W + COLUMN);
     }
 
     #[test]

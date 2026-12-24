@@ -11,3 +11,6 @@
 *.swp
 Thumbs.db
 desktop.ini
+
+# Wrangler (the Cloudflare tool) keeps its temporary files here
+/mailbox/.wrangler/

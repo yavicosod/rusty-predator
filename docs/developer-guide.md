@@ -26,6 +26,8 @@ is embedded only into the binary by `build.rs`.
 | [`src/gui.rs`](../src/gui.rs) | The window and tray icon, in plain Win32 (standard controls, no framework), timers, hardware-button input, single-instance handling. |
 | [`src/status_report.rs`](../src/status_report.rs) | `--status`: a read-only report built from `Get*` calls only. |
 | [`src/system.rs`](../src/system.rs) | Small Windows helpers: starting System32 programs without a console window, reading the power status. |
+| [`src/send.rs`](../src/send.rs), [`src/send_window.rs`](../src/send_window.rs) | Send report: makes a support report anonymous, encrypts it and posts it to the mailbox, and the window that shows it first. |
+| [`mailbox/`](../mailbox) | The server side of Send report: a Cloudflare Worker, its tests and [setup](../mailbox/README.md). |
 | [`examples/`](../examples) | Research and test tools, not shipped. See [below](#research-tools). The capture tools share `examples/common/`. |
 | [`tools/`](../tools) | PowerShell setup scripts for start at logon and the PredatorSense button. |
 

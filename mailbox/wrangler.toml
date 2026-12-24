@@ -1,0 +1,24 @@
+# Settings for `npx wrangler deploy`. Nothing here is secret.
+name = "rusty-predator"
+main = "worker.js"
+compatibility_date = "2026-12-01"
+workers_dev = true
+preview_urls = false
+
+# No request logs: they would hold the senders' IP addresses.
+[observability]
+enabled = false
+
+# The storage of yavicosod's account; without the id, Wrangler creates a new one.
+[[kv_namespaces]]
+binding = "REPORTS"
+id = "5e59160791ef4cc080b6dd5cff234125"
+
+# About 3 reports a minute from one address.
+[[ratelimits]]
+name = "LIMIT"
+namespace_id = "1001"
+
+[ratelimits.simple]
+limit = 3
+period = 60

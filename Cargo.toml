@@ -1,6 +1,6 @@
 [package]
 name = "rusty-predator"
-version = "0.3.1"
+version = "0.3.2"
 edition = "2021"
 rust-version = "1.88"
 description = "Tiny PredatorSense replacement for Acer Predator laptops: fans, fan curves, Turbo/Balanced/Eco, GPU, keyboard lighting (BIOS WMI)"
@@ -27,6 +27,9 @@ style = { level = "warn", priority = -1 }
 complexity = { level = "warn", priority = -1 }
 pedantic = { level = "warn", priority = -1 }
 
+[dependencies]
+crypto_box = { version = "0.9.1", features = ["seal"] }
+
 [dependencies.windows]
 version = "0.62"
 features = [
@@ -34,6 +37,7 @@ features = [
     "Win32_Devices_HumanInterfaceDevice",
     "Win32_Foundation",
     "Win32_Graphics_Gdi",
+    "Win32_Networking_WinHttp",
     "Win32_Security",
     "Win32_Storage_FileSystem",
     "Win32_System_Com",

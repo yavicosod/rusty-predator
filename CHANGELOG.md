@@ -1,4 +1,11 @@
 # Changelog
+## 0.3.2 (2026-12-24)
+- **Added:** a **Send report** button. It shows the whole report, you can change it, and only when you
+  click Send there is it encrypted and sent to the developer. No account is needed, and the report
+  doesn't say who you are. See [what is sent](docs/user-guide.md#send-report).
+- **Fixed:** the bottom of the window could be below the edge of the screen. It now opens inside the
+  screen, and has two columns when one doesn't fit (many features, or a high Windows scaling).
+
 
 ## 0.3.1 (2026-12-24)
 - **Added:** the window's title shows the version.
