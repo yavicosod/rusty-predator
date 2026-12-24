@@ -1672,7 +1672,7 @@ impl<B: Backend> Controller<B> {
                 return Err(Error::NeedsAc);
             }
         }
-        let released = if on { self.release_eco()? } else { false };
+        let released = on && self.release_eco()?;
         let r = self.update(part::TURBO | part::FANS | part::GPU, |s| {
             s.turbo = on;
             if on {
@@ -1742,7 +1742,7 @@ impl<B: Backend> Controller<B> {
         if on && self.caps.fan_slots == 0 {
             return Err(Error::NotPresent("fan control"));
         }
-        let released = if on { self.release_eco()? } else { false };
+        let released = on && self.release_eco()?;
         let saved = (self.tracks, self.curve_fell_back_to_auto);
         if on {
             let c = self.settings.balanced_curve.clone();
@@ -2061,7 +2061,7 @@ impl<B: Backend> Controller<B> {
             return Ok(TurboButton::RefusedOnBattery);
         }
         // The button wins over Balanced and Eco. If Windows keeps Eco's limits, nothing changes.
-        let released = if on { self.release_eco()? } else { false };
+        let released = on && self.release_eco()?;
         let saved = self.settings.clone();
         self.settings.turbo = on;
         if on {

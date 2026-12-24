@@ -69,14 +69,14 @@ use windows::Win32::UI::WindowsAndMessaging::{
     LoadCursorW, MessageBoxW, PostMessageW, PostQuitMessage, RegisterClassExW, RegisterWindowMessageW, SendMessageW,
     SetForegroundWindow, SetTimer, SetWindowLongPtrW, SetWindowPos, SetWindowTextW, ShowWindow, SwitchToThisWindow,
     SystemParametersInfoW, TrackPopupMenu, TranslateMessage, ASFW_ANY, CW_USEDEFAULT, GWLP_USERDATA, GW_OWNER, HICON,
-    HMENU, ICONINFO, IDC_ARROW, IDNO, IDYES, MB_DEFBUTTON2, MB_ICONERROR, MB_ICONQUESTION, MB_OK, MB_YESNOCANCEL,
-    MF_CHECKED, MF_SEPARATOR, MF_STRING, MF_UNCHECKED, MSG, NONCLIENTMETRICSW, RI_KEY_BREAK, RI_KEY_E0, SIZE_MINIMIZED,
-    SIZE_RESTORED, SPI_GETNONCLIENTMETRICS, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOZORDER, SW_HIDE, SW_SHOWNORMAL,
-    SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS, TPM_RIGHTBUTTON, WINDOW_EX_STYLE, WINDOW_STYLE, WM_APP, WM_APPCOMMAND,
-    WM_CLOSE, WM_COMMAND, WM_CONTEXTMENU, WM_CTLCOLORSTATIC, WM_DESTROY, WM_DRAWITEM, WM_ENDSESSION, WM_HSCROLL,
-    WM_INPUT, WM_LBUTTONDBLCLK, WM_LBUTTONUP, WM_POWERBROADCAST, WM_RBUTTONUP, WM_SETFONT, WM_SIZE, WM_TIMER, WM_USER,
-    WNDCLASSEXW, WS_CAPTION, WS_CHILD, WS_GROUP, WS_MINIMIZEBOX, WS_OVERLAPPED, WS_SYSMENU, WS_TABSTOP, WS_VISIBLE,
-    WS_VSCROLL,
+    HMENU, ICONINFO, IDC_ARROW, IDNO, IDYES, MB_DEFBUTTON2, MB_ICONERROR, MB_ICONQUESTION, MB_OK, MB_YESNO,
+    MB_YESNOCANCEL, MF_CHECKED, MF_SEPARATOR, MF_STRING, MF_UNCHECKED, MSG, NONCLIENTMETRICSW, RI_KEY_BREAK, RI_KEY_E0,
+    SIZE_MINIMIZED, SIZE_RESTORED, SPI_GETNONCLIENTMETRICS, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOZORDER, SW_HIDE,
+    SW_SHOWNORMAL, SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS, TPM_RIGHTBUTTON, WINDOW_EX_STYLE, WINDOW_STYLE, WM_APP,
+    WM_APPCOMMAND, WM_CLOSE, WM_COMMAND, WM_CONTEXTMENU, WM_CTLCOLORSTATIC, WM_DESTROY, WM_DRAWITEM, WM_ENDSESSION,
+    WM_HSCROLL, WM_INPUT, WM_LBUTTONDBLCLK, WM_LBUTTONUP, WM_POWERBROADCAST, WM_RBUTTONUP, WM_SETFONT, WM_SIZE,
+    WM_TIMER, WM_USER, WNDCLASSEXW, WS_CAPTION, WS_CHILD, WS_GROUP, WS_MINIMIZEBOX, WS_OVERLAPPED, WS_SYSMENU,
+    WS_TABSTOP, WS_VISIBLE, WS_VSCROLL,
 };
 
 /// Window class; a second instance finds the running one by it.
@@ -1595,24 +1595,9 @@ impl App {
     /// to send it. Uses its own short-lived WMI connection; writes nothing to the firmware.
     unsafe fn detect_features(&mut self) {
         crate::log::line("support report requested");
-        let text = status_report::support_report(self.ctl.ec_hid.as_ref());
-        let Some(dir) = settings::path().and_then(|p| p.parent().map(std::path::Path::to_path_buf)) else {
-            self.set_status("Support report failed: %APPDATA% is not set");
-            return;
-        };
-        let product = firmware_ids().0;
-        let safe: String =
-            product.chars().map(|c| if c.is_ascii_alphanumeric() || c == '-' { c } else { '_' }).collect();
-        let path = dir.join(if safe.is_empty() { "support.txt".into() } else { format!("support-{safe}.txt") });
-        // With the user's own rights, like everything in this folder.
-        let write = || {
-            std::fs::create_dir_all(&dir)?;
-            std::fs::write(&path, &text)
-        };
-        match crate::system::as_plain_user(write) {
+        match save_support_report(self.ctl.ec_hid.as_ref()) {
             Ok(()) => {
-                reveal_in_explorer(&path);
-                let msg = "Support report saved: send the selected file to the developer";
+                let msg = "Support report saved: add what doesn't work, then send the file";
                 self.notify_if_hidden(msg);
                 self.set_status(msg);
             }
@@ -2531,6 +2516,37 @@ unsafe fn error_box(text: &str) {
     MessageBoxW(None, &wide(text), &wide(TITLE), MB_ICONERROR | MB_OK);
 }
 
+/// Write the support report next to the settings file and open Explorer on it.
+fn save_support_report(ec: Option<&hid::ec_hid::EcHid>) -> std::result::Result<(), String> {
+    let text = status_report::support_report(ec);
+    let dir = settings::path().and_then(|p| p.parent().map(std::path::Path::to_path_buf));
+    let dir = dir.ok_or("%APPDATA% is not set")?;
+    let product = firmware_ids().0;
+    let safe: String = product.chars().map(|c| if c.is_ascii_alphanumeric() || c == '-' { c } else { '_' }).collect();
+    let path = dir.join(if safe.is_empty() { "support.txt".into() } else { format!("support-{safe}.txt") });
+    // With the user's own rights, like everything in this folder.
+    let write = || {
+        std::fs::create_dir_all(&dir)?;
+        std::fs::write(&path, &text)
+    };
+    crate::system::as_plain_user(write).map_err(|e| e.to_string())?;
+    reveal_in_explorer(&path);
+    Ok(())
+}
+
+/// The app can't run here (`why`): say so, and offer the support report that could change that.
+unsafe fn offer_support_report(why: &Error) {
+    let text = format!(
+        "Cannot reach the Acer gaming interface.\n\n{why}\n\nIs this an Acer gaming laptop? Then a support report \
+         shows what it has instead. It only reads.\n\nCreate the report now?"
+    );
+    if MessageBoxW(None, &wide(&text), &wide(TITLE), MB_YESNO | MB_ICONERROR) == IDYES {
+        if let Err(e) = save_support_report(hid::ec_hid::detect().as_ref()) {
+            error_box(&format!("Support report failed: {e}"));
+        }
+    }
+}
+
 /// Another instance is already running: ask it to show (or, for `--toggle`, show or hide) its
 /// window.
 unsafe fn signal_running_instance(mode: StartMode) {
@@ -2649,7 +2665,7 @@ unsafe fn create_main_window(icon: HICON, icon_small: HICON) -> Option<(HWND, f3
     let hwnd = CreateWindowExW(
         WINDOW_EX_STYLE(0),
         CLASS,
-        &wide(TITLE),
+        &wide(&format!("{TITLE} {}", env!("CARGO_PKG_VERSION"))),
         MAIN_STYLE,
         CW_USEDEFAULT,
         CW_USEDEFAULT,
@@ -2706,7 +2722,7 @@ pub fn run(mode: StartMode) -> i32 {
         let wmi = match Wmi::connect() {
             Ok(w) => w,
             Err(e) => {
-                error_box(&format!("Cannot reach the Acer gaming interface.\n\n{e}"));
+                offer_support_report(&e);
                 return 1;
             }
         };

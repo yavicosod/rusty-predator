@@ -6,12 +6,12 @@ use crate::hid;
 use crate::models::{self, Model};
 use crate::protocol::{
     battery_info_args, byte, decode_fan_mode, fan_speed_id, format_sensor, kb_timeout_get_input, kb_timeout_label,
-    running_gpu_mode, usb_charge_label, Arg, GpuMode, Method, MiscSetting, COOLBOOST_GET, FAN_SLOTS, PROFILE_GET,
-    SENSOR_LIST_GET, USB_CHARGE_GET,
+    running_gpu_mode, usb_charge_label, Arg, GpuMode, Method, MiscSetting, Sensor, COOLBOOST_GET, FAN_SLOTS,
+    PROFILE_GET, SENSOR_LIST_GET, USB_CHARGE_GET,
 };
 use crate::protocol::{ADAPTER_GET, BATTERY_CYCLES, BATTERY_DESIGN, BATTERY_TEMPERATURE, LOGO_ID, POWER_STATE_GET};
 use crate::settings::Settings;
-use crate::smbios::AcerSmbios;
+use crate::smbios::{structures, AcerSmbios, TYPE_FEATURES, TYPE_GAMING, TYPE_HOTKEYS};
 use crate::system::{display_adapter_ids, pending_gpu_mode};
 use std::fmt::Write;
 
@@ -155,19 +155,23 @@ pub fn report<B: Backend>(hw: B, model: &'static Model) -> (String, B) {
 }
 
 /// The `--status` report plus an exhaustive read-only sweep of every method input the newer Acer
-/// apps use, so an unknown model's real capabilities can be decoded from one file. `product` and
-/// `bios` name the machine (empty when unknown). Only Get* methods are called; nothing is written
-/// to the firmware. `hid` is the machine's HID collection list (`hid::bus::list`).
-pub fn detect<B: Backend>(
-    hw: B,
-    product: &str,
-    bios: &str,
-    hid: &[hid::Info],
-    ec: Option<&hid::ec_hid::EcHid>,
-) -> (String, B) {
-    let (base, hw) = report(hw, models::find(product, ec.is_some()));
-    let mut out =
-        format!("detect report\nproduct: {product}\nBIOS: {bios}\n\n{base}\n--- feature sweep (read-only) ---\n");
+/// apps use, so an unknown model's real capabilities can be decoded from one file. `product` names
+/// the machine (empty when unknown), `ec_hid`: it has the EC HID interface. Only Get* methods are
+/// called; nothing is written to the firmware.
+pub fn detect<B: Backend>(hw: B, product: &str, ec_hid: bool) -> (String, B) {
+    let (base, hw) = report(hw, models::find(product, ec_hid));
+    let mut out = format!("{base}\n--- feature sweep (read-only) ---\n");
+
+    // What `Capabilities::detect` asked, raw, for everything it left out too.
+    for slot in 0..FAN_SLOTS {
+        let _ = writeln!(out, "fan slot {slot}: {:?}", raw_hex(&hw, Method::GetGamingFanBehavior, 1 << slot));
+    }
+    for s in Sensor::ALL {
+        let _ = writeln!(out, "sensor {}: {:?}", s.label(), raw_hex(&hw, Method::GetGamingSysInfo, s.input()));
+    }
+    for zone in 0..4u64 {
+        let _ = writeln!(out, "zone {} colour: {:?}", zone + 1, raw_hex(&hw, Method::GetGamingRgbKb, 1 << zone));
+    }
 
     // GetGamingMiscSetting 0..=23: known 1 Turbo, 2 GpuMode, 5 GpuOc, 6 BootAnimation; the newer
     // apps also read 9 (GPU-switch support), 10 (operating-mode capability), 11 (current mode).
@@ -220,53 +224,101 @@ pub fn detect<B: Backend>(
     let _ = writeln!(out, "battery function data: {adaptive:?}");
     // EC light-bar layout (uint8[] answer, bars in bytes 5-12).
     let _ = writeln!(out, "light bar layout: {:02X?}", hw.get_bytes(Method::GetGamingLed, 0x10));
+    (out, hw)
+}
 
-    // HID: Acer's lighting collections, then every vendor-defined collection (usage page
-    // 0xFF00 and up) for bringing up devices this app doesn't know yet.
-    let _ = writeln!(
-        out,
-        "
---- HID (read-only) ---"
-    );
-    for (info, kind) in hid::lighting_devices(hid) {
+/// The USB (HID) devices: Acer's lighting collections, then every vendor-defined (usage page
+/// 0xFF00 and up), lamp (0x59) and Acer hotkey (0x88) collection, for devices this app doesn't know
+/// yet. Device paths are left out: they can hold a serial number.
+fn hid_section(infos: &[hid::Info]) -> String {
+    let mut out = String::from("--- HID (read-only) ---\n");
+    for (info, kind) in hid::lighting_devices(infos) {
         let _ = writeln!(out, "lighting: {kind:?}  {:04X}:{:04X} page {:04X}", info.vid, info.pid, info.usage_page);
     }
-    for i in hid.iter().filter(|i| i.usage_page >= 0xFF00) {
+    for i in infos.iter().filter(|i| i.usage_page >= 0xFF00 || matches!(i.usage_page, 0x59 | 0x88)) {
         let _ = writeln!(
             out,
-            "vendor collection {:04X}:{:04X} page {:04X} usage {:04X} feature {} output {}",
+            "collection {:04X}:{:04X} page {:04X} usage {:04X} feature {} output {}",
             i.vid, i.pid, i.usage_page, i.usage, i.feature_len, i.output_len
         );
     }
-    if let Some(ec) = ec {
-        ec_hid_section(&mut out, ec);
-    }
-
-    (out, hw)
+    out
 }
+
+/// What the HID lights and the USB keyboard say about themselves. The app asks the same at start.
+fn hid_answers(product: &str) -> String {
+    let mut out = String::new();
+    for light in hid::detect(product) {
+        let _ = writeln!(out, "light {}: {:?}", light.name(), light.target);
+    }
+    if let Some(k) = hid::key_options::detect() {
+        let _ = writeln!(out, "keyboard: Win key locked {:?}, 30 s timeout {:?}", k.win_lock, k.timeout_30s);
+    }
+    out
+}
+
+/// Acer's own SMBIOS structures as raw bytes. Only these three: others can hold serial numbers.
+fn smbios_section(table: &[u8]) -> String {
+    let mut out = String::from("--- Acer SMBIOS structures ---\n");
+    for s in structures(table) {
+        if matches!(s.kind, TYPE_GAMING | TYPE_HOTKEYS | TYPE_FEATURES) {
+            let _ = writeln!(out, "{:02X}: {:02X?}", s.kind, s.data);
+        }
+    }
+    out
+}
+
+/// For the person who sends the report: what they saw is the one thing it can't find out.
+const QUESTIONS: &str = "PLEASE FILL IN (type here, then save this file)
+What doesn't work, and what happens instead?
+>
+Which key, light or fan does it concern, and what did you click?
+>
+Does it work in PredatorSense or NitroSense? Which version?
+>
+";
 
 /// Newest part of the log put into a support report.
 const LOG_TAIL: usize = 256 * 1024;
 
-/// Everything needed to improve support for a tester's laptop, in one text: Windows version, the
-/// detect sweep (`detect`), the settings file and the newest part of the log. Read-only: it
-/// connects to WMI on its own and writes nothing to the firmware.
+/// Everything needed to improve support for a tester's laptop, in one text: questions for the
+/// tester, the hardware, the detect sweep (`detect`), HID devices, the firmware's class definitions,
+/// the settings file and the newest part of the log. Read-only: it connects to WMI on its own and
+/// writes nothing to the firmware. A laptop without the gaming interface gets all the other parts.
 #[must_use]
 pub fn support_report(ec: Option<&hid::ec_hid::EcHid>) -> String {
     let (product, bios) = crate::system::firmware_ids();
-    let detected = match crate::wmi::Wmi::connect() {
-        Ok(w) => detect(w, &product, &bios, &hid::bus::list(), ec).0,
-        Err(e) => format!("error: {e}\n"),
+    let machine = format!(
+        "product: {product}\nBIOS: {bios}\n{}other fan, light or power programs running: {:?}\n",
+        crate::system::hardware_names(),
+        crate::system::rival_programs()
+    );
+    let firmware = match crate::wmi::Wmi::connect() {
+        Ok(w) => detect(w, &product, ec.is_some()).0,
+        Err(e) => format!("gaming interface not available: {e}\n"),
     };
+    let mut devices = hid_section(&hid::bus::list());
+    devices.push_str(&hid_answers(&product));
+    if let Some(ec) = ec {
+        ec_hid_section(&mut devices, ec);
+    }
+    let smbios = crate::wmi::smbios_tables().map_or_else(|e| format!("SMBIOS: {e}\n"), |t| smbios_section(&t));
+    let classes = crate::wmi::acer_classes().map_or_else(|e| format!("{e}\n"), |c| c.join("\n"));
     let settings = crate::settings::path().and_then(|p| std::fs::read_to_string(p).ok());
     let log = crate::log::tail(LOG_TAIL);
-    support_text(&crate::system::windows_version(), &detected, settings.as_deref(), log.as_deref())
+    support_text(
+        &crate::system::windows_version(),
+        &[&machine, &firmware, &devices, &smbios, &format!("--- Acer WMI classes ---\n{classes}\n")],
+        settings.as_deref(),
+        log.as_deref(),
+    )
 }
 
-fn support_text(windows: &str, detected: &str, settings: Option<&str>, log: Option<&str>) -> String {
+fn support_text(windows: &str, parts: &[&str], settings: Option<&str>, log: Option<&str>) -> String {
     format!(
-        "Rusty Predator {} support report\nWindows: {windows}\n\n{detected}\n--- settings.ini ---\n{}\n--- log (newest part) ---\n{}",
+        "Rusty Predator {} support report\n\n{QUESTIONS}\nWindows: {windows}\n{}\n--- settings.ini ---\n{}\n--- log (newest part) ---\n{}",
         env!("CARGO_PKG_VERSION"),
+        parts.join("\n"),
         settings.unwrap_or("(none)\n"),
         log.unwrap_or("(none)\n"),
     )
@@ -303,15 +355,48 @@ mod tests {
 
     #[test]
     fn support_text_has_every_part() {
-        let t = super::support_text("Windows 11", "detect report\n", Some("turbo=0\n"), None);
+        let t = super::support_text("Windows 11", &["product: X\n", "--- HID ---\n"], Some("turbo=0\n"), None);
         let parts = [
-            "support report\nWindows: Windows 11",
-            "detect report",
+            "support report\n\nPLEASE FILL IN",
+            "Windows: Windows 11\nproduct: X\n\n--- HID ---",
             "--- settings.ini ---\nturbo=0",
             "--- log (newest part) ---\n(none)",
         ];
         for part in parts {
             assert!(t.contains(part), "{part:?} in\n{t}");
+        }
+    }
+
+    #[test]
+    fn only_acers_smbios_structures_are_shown() {
+        // Type 1 holds the serial number and UUID.
+        let table = [1, 6, 0, 0, 0x5E, 0x5E, 0, 0, 0xAC, 6, 0, 0, 2, 68, 0, 0];
+        let t = super::smbios_section(&table);
+        assert!(t.contains("AC: [AC, 06, 00, 00, 02, 44]") && !t.contains("5E"), "{t}");
+    }
+
+    #[test]
+    fn unknown_devices_are_listed_without_their_path() {
+        let info = |usage_page| crate::hid::Info {
+            path: "SERIAL".into(),
+            vid: 0x1234,
+            pid: 0x5678,
+            usage_page,
+            usage: 1,
+            feature_len: 9,
+            output_len: 65,
+        };
+        let t = super::hid_section(&[info(0xFF02), info(0x59), info(1)]);
+        assert_eq!(t.matches("collection 1234:5678").count(), 2, "{t}");
+        assert!(!t.contains("SERIAL"));
+    }
+
+    /// The parts that need no Acer firmware, on whatever machine runs the test.
+    #[test]
+    fn the_report_works_without_the_gaming_interface() {
+        let t = super::support_report(None);
+        for part in ["PLEASE FILL IN", "product: ", "processor: ", "--- HID", "--- Acer WMI classes", "--- log"] {
+            assert!(t.contains(part), "{part:?} missing");
         }
     }
 
@@ -417,11 +502,11 @@ mod tests {
 
     #[test]
     fn detect_adds_the_sweep_and_stays_read_only() {
-        let (text, hw) = super::detect(Mock::pt515(), "Predator PT515-51", "V1.13", &[], None);
+        let (text, hw) = super::detect(Mock::pt515(), "Predator PT515-51", false);
         for section in [
-            "detect report",
-            "product: Predator PT515-51",
-            "BIOS: V1.13",
+            "fan slot 1: ",
+            "sensor GPU: ",
+            "zone 4 colour: ",
             "--- feature sweep (read-only) ---",
             "misc settings:",
             "  misc  9: ",

@@ -5,7 +5,7 @@ curves, Turbo / Balanced / Eco modes, GPU overclock and GPU mode, keyboard light
 laptop's other firmware settings, in one ~650 KB program with no services, no drivers and no
 runtime. It was called Predator Lite up to version 0.1.1.
 
-[![CI](https://github.com/yavcsd/rusty-predator/actions/workflows/ci.yml/badge.svg)](https://github.com/yavcsd/rusty-predator/actions/workflows/ci.yml)
+[![CI](https://github.com/yavicosod/rusty-predator/actions/workflows/ci.yml/badge.svg)](https://github.com/yavicosod/rusty-predator/actions/workflows/ci.yml)
 [![License: MIT](https://img.shields.io/badge/license-MIT-blue.svg)](LICENSE)
 ![Platform: Windows 10/11](https://img.shields.io/badge/platform-Windows%2010%20%7C%2011-informational)
 
@@ -138,7 +138,7 @@ runtime. It was called Predator Lite up to version 0.1.1.
 | Laptop | Status |
 |---|---|
 | **Acer Predator Triton 500 (PT515-51)**, BIOS V1.13, Windows 11 | **Tested.** Every feature was used on this laptop, and almost every firmware write was checked by reading it back. The [verification status](docs/firmware-interface.md#verification-status) lists the exceptions. |
-| About 120 more **Predator** (Helios, Helios Neo, Triton) and **Nitro** models, 2018 to 2026 | **Known, not tested.** Their differences are built in: functions that answer but do nothing are hidden, and models that need another command get it. The list is in [Supported laptops](docs/supported-laptops.md). |
+| About 140 more **Predator** (Helios, Helios Neo, Triton) and **Nitro** models, 2018 to 2026 | **Known, not tested.** Their differences are built in: functions that answer but do nothing are hidden, and models that need another command get it. The list is in [Supported laptops](docs/supported-laptops.md). |
 | Other Acer laptops with the same firmware interface | **May work, not tested.** Features the firmware doesn't offer are detected at start and hidden. |
 | Newer models (about 2022 on, e.g. Helios Neo, Nitro V) with firmware operating modes, a charge limit, a lid logo, a light bar or Dust Defender | **Experimental, not tested.** The app detects these features and shows them. Changing them needs **Experimental features** (in System), because their encodings come from Acer's own software and an independent tool but were never tried on such a laptop. |
 | 2023+ models with per-key RGB keyboards (Chicony, Sunrex), MagForce WASD keys, Darfon logo / light bar / InfiniteRing lights, zoned EC lighting, or (2025+) the embedded controller's USB interface | **Experimental, not tested.** These are driven over USB HID. The **Lighting** section and the per-key window appear only when the devices are found, and also need Experimental features. |
@@ -162,7 +162,7 @@ model name.
 
 ## Quick start
 
-1. Download `rusty-predator.zip` from [Releases](https://github.com/yavcsd/rusty-predator/releases)
+1. Download `rusty-predator.zip` from [Releases](https://github.com/yavicosod/rusty-predator/releases)
    and unzip it somewhere permanent, e.g. `C:\Tools\Rusty Predator`. You can also
    [build it yourself](#building-from-source).
 2. **Exit PredatorSense** if it is installed. Two programs controlling the same fans fight each
@@ -201,7 +201,7 @@ rusty-predator.exe --status FILE    write a read-only hardware report
 You need [Rust](https://rustup.rs) (stable, MSVC toolchain) on Windows 10/11.
 
 ```
-git clone https://github.com/yavcsd/rusty-predator.git
+git clone https://github.com/yavicosod/rusty-predator.git
 cd rusty-predator
 cargo test             # unit tests against a simulated firmware: no admin rights, no hardware access
 cargo build --release  # target\release\rusty-predator.exe

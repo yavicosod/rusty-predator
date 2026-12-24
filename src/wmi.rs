@@ -493,20 +493,58 @@ impl Conn {
 
     /// `MSSMBios_RawSMBiosTables.SMBiosData`: every SMBIOS structure, back to back.
     fn smbios(&self) -> Result<Vec<u8>> {
-        unsafe {
-            let en = self.svc.ExecQuery(
-                &BSTR::from("WQL"),
-                &BSTR::from("SELECT SMBiosData FROM MSSMBios_RawSMBiosTables"),
-                WBEM_FLAG_FORWARD_ONLY | WBEM_FLAG_RETURN_IMMEDIATELY,
-                None,
-            )?;
+        read_smbios(&self.svc)
+    }
+}
+
+fn read_smbios(svc: &IWbemServices) -> Result<Vec<u8>> {
+    unsafe {
+        let en = svc.ExecQuery(
+            &BSTR::from("WQL"),
+            &BSTR::from("SELECT SMBiosData FROM MSSMBios_RawSMBiosTables"),
+            WBEM_FLAG_FORWARD_ONLY | WBEM_FLAG_RETURN_IMMEDIATELY,
+            None,
+        )?;
+        let mut objs = [None];
+        let mut got = 0u32;
+        en.Next(WBEM_INFINITE, &mut objs, &raw mut got).ok()?;
+        let (1, Some(o)) = (got, objs[0].take()) else {
+            return Err(Error::Wmi("no SMBIOS tables".into()));
+        };
+        get_prop(&o, "SMBiosData")?.as_bytes().ok_or_else(|| Error::Wmi("SMBiosData is not a byte array".into()))
+    }
+}
+
+/// The raw SMBIOS tables, also on a laptop without the gaming interface.
+///
+/// # Errors
+/// `Error::Wmi` when Windows doesn't give them.
+pub fn smbios_tables() -> Result<Vec<u8>> {
+    read_smbios(&connect_ns("ROOT\\WMI")?)
+}
+
+/// The definitions (MOF text) of the firmware's Acer classes: every method with its parameters.
+/// Asks Windows only; no firmware method runs.
+///
+/// # Errors
+/// `Error::Wmi` when Windows can't list its classes.
+pub fn acer_classes() -> Result<Vec<String>> {
+    let query = "SELECT * FROM meta_class WHERE __CLASS LIKE 'Acer%' OR __CLASS LIKE 'APGe%' \
+                 OR __CLASS LIKE '%Gaming%' OR __CLASS LIKE 'BatteryControl%' OR __CLASS LIKE 'WMID%'";
+    let mut out = Vec::new();
+    unsafe {
+        let en = connect_ns("ROOT\\WMI")?.ExecQuery(
+            &BSTR::from("WQL"),
+            &BSTR::from(query),
+            WBEM_FLAG_FORWARD_ONLY | WBEM_FLAG_RETURN_IMMEDIATELY,
+            None,
+        )?;
+        loop {
             let mut objs = [None];
             let mut got = 0u32;
             en.Next(WBEM_INFINITE, &mut objs, &raw mut got).ok()?;
-            let (1, Some(o)) = (got, objs[0].take()) else {
-                return Err(Error::Wmi("no SMBIOS tables".into()));
-            };
-            get_prop(&o, "SMBiosData")?.as_bytes().ok_or_else(|| Error::Wmi("SMBiosData is not a byte array".into()))
+            let (1, Some(class)) = (got, objs[0].take()) else { return Ok(out) };
+            out.push(class.GetObjectText(0)?.to_string());
         }
     }
 }

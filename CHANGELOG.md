@@ -1,5 +1,18 @@
 # Changelog
 
+## 0.3.1 (2026-12-24)
+- **Added:** the window's title shows the version.
+- **Changed:** when Windows has powered the NVIDIA GPU down, its temperature reads "asleep" instead
+  of `--`.
+- **Changed:** the support report holds what was missing to fix other laptops: questions for you to
+  answer, the processor, board and graphics names, other programs that control fans or lights, the raw
+  answers behind features that were not detected, what each USB light says it can do, Acer's hardware
+  tables and the firmware's list of methods. Still read-only, and without serial numbers.
+- **Added:** on a laptop without the gaming interface the app offers that report instead of only
+  showing an error.
+- **Changed:** the issue forms ask for the support report.
+- **Changed:** the project moved to <https://github.com/yavicosod/rusty-predator>; all links point there.
+
 ## 0.3.0 (2026-12-24)
 - **Fixed, on the PT515-51** (all found by reading its firmware again, code by code):
   - the Turbo button did nothing visible when the GPU level was Faster;
@@ -148,7 +161,7 @@
 ## 0.2.0 (2026-11-03)
 
 - **Renamed to Rusty Predator** (it was Predator Lite). The program is now `rusty-predator.exe`
-  and the project is at <https://github.com/yavcsd/rusty-predator>. Settings move to
+  and the project is at <https://github.com/yavicosod/rusty-predator>. Settings move to
   `%APPDATA%\RustyPredator` at the first start. To update, see
   [the installation guide](docs/installation.md#from-predator-lite-011-or-older).
 

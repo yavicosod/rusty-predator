@@ -5,24 +5,18 @@ title: "[Laptop] <model, e.g. PH315-54>"
 labels: laptop-support
 ---
 
-**Model** (sticker under the laptop, e.g. PT515-51):
-
-**BIOS version** (`msinfo32` > BIOS Version/Date):
-
-**Windows version:**
-
-**Status report**
-Run `rusty-predator.exe --status report.txt` in an administrator prompt (it only reads the
-hardware) and paste the file here or attach it:
-
-```
-(paste report.txt)
-```
+**Support report**
+Click **Support report** at the bottom of the window. If the app can't start on your laptop, it
+offers to make the report. Explorer opens with the file selected. Answer the questions at its top,
+save it and drag it into this issue. Making it only reads the hardware.
 
 **What works / what doesn't**
-- Monitoring (temperatures, fan RPM, duty %):
-- Fan modes (Auto / Max / Custom) and the duty readout matching the slider:
-- Turbo / Balanced / Eco:
-- Turbo button and PredatorSense button:
-- Keyboard lighting:
-- Other (GPU mode, LCD overdrive, Win key, backlight timeout, boot animation, USB charging):
+- Monitoring (temperatures, fan RPM):
+- Fan modes (Auto / Max / Custom):
+- Turbo / Balanced / Eco / firmware modes:
+- Turbo button and PredatorSense or NitroSense button:
+- Keyboard lighting (which zones or keys, which effects, right direction?):
+- Other lights (logo, light bar):
+- Other (GPU mode, LCD overdrive, Win key, backlight timeout, charge limit, USB charging):
+
+**Did you switch Experimental features on?**

@@ -27,7 +27,7 @@ Nothing else is needed: no .NET, no Visual C++ redistributable, no driver.
 ## Install
 
 1. Download `rusty-predator.zip` from the
-   [Releases page](https://github.com/yavcsd/rusty-predator/releases).
+   [Releases page](https://github.com/yavicosod/rusty-predator/releases).
 2. Unzip it into a folder of your choice, for example `C:\Tools\Rusty Predator`. The optional
    start-at-logon and button setups copy `rusty-predator.exe` to `C:\Program Files\Rusty Predator`
    and run that copy, so moving the folder afterwards doesn't break them.
@@ -37,7 +37,7 @@ The folder holds:
 | File | What it is |
 |---|---|
 | `rusty-predator.exe` | The program |
-| `README.md`, `LICENSE` | Overview and license. The full guides are on the [project page](https://github.com/yavcsd/rusty-predator#guides). |
+| `README.md`, `LICENSE` | Overview and license. The full guides are on the [project page](https://github.com/yavicosod/rusty-predator#guides). |
 | `tools\install-autostart.ps1`, `tools\uninstall-autostart.ps1` | [Start at logon](#start-at-logon) |
 | `tools\install-predatorsense-button.ps1`, `tools\uninstall-predatorsense-button.ps1` | [PredatorSense button setup](predatorsense-button.md) |
 | `tools\common.ps1` | Shared by the scripts above |

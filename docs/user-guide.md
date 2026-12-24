@@ -22,7 +22,8 @@ Controls for anything your laptop's firmware doesn't support are greyed out.
 
 ### Monitoring
 
-- **CPU, GPU and System**: temperatures in °C.
+- **CPU, GPU and System**: temperatures in °C. **GPU: asleep** means that Windows has powered the
+  NVIDIA GPU down because nothing uses it (Hybrid mode). The temperature returns when it wakes up.
 - **CPU fan, GPU fan, Fan 3**: speed in RPM and, after the comma, the fan's real **duty cycle**
   (how hard it is driven, 0–100 %). On the PT515-51, "GPU fan" and "Fan 3" are the two fans on
   the GPU side.
@@ -295,19 +296,27 @@ Attach it when reporting a problem or a new laptop model.
 
 The **Support report** button at the bottom of the window (also in the tray menu, and
 `--detect FILE`) puts everything needed to fix a problem or support your laptop into one file:
+- a few questions at the top. **Please answer them and save the file:** the app can't see a key that
+  stays dark or hear a fan;
 - the Rusty Predator version and the Windows version;
+- the names of the laptop, board, processor and graphics chips, and running programs that also
+  control fans, lights or power (such as PredatorSense);
 - a fuller version of the `--status` report. It also sweeps every misc setting, gaming LED, APGe
   function, the fan table, the battery and light-bar answers, the HID devices and the embedded
   controller's answers, so it shows everything your laptop's firmware answers, decoded where
   known and raw where not;
+- what the USB lights and keyboard say they can do, Acer's hardware tables and the list of methods
+  the firmware has;
 - your `settings.ini`;
 - the newest part of the [log](#log).
 
 The file lands in `%APPDATA%\RustyPredator\support-<model>.txt` and Explorer opens with it
-selected: send that file to whoever gave you Rusty Predator, or attach it to an issue. Making it
-only reads; nothing is written to the firmware. It contains no personal data: the model, BIOS
-version, Windows version, your settings and the log, where your user folder is written as
+selected. Send that file to whoever gave you Rusty Predator, or attach it to an issue. Making it
+only reads; nothing is written to the firmware. It contains no serial numbers and no personal
+data besides what you type in: your settings and the log are in it, where your user folder is written as
 `%USERPROFILE%`.
+
+On a laptop without Acer's gaming interface the app can't start. It then offers to make this report.
 
 ## Troubleshooting
 

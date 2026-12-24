@@ -327,6 +327,8 @@ pub fn decode_duty(output: u64) -> Result<Option<u8>, FirmwareError> {
 #[must_use]
 pub fn format_sensor(s: Sensor, value: Option<u16>, duty: Option<u8>) -> String {
     match value {
+        // Windows powers an unused NVIDIA GPU down, and the firmware then reads 0.
+        Some(0) if s == Sensor::GpuTemp => format!("{}: asleep", s.label()),
         Some(v) if s.is_temp() && VALID_TEMP_C.contains(&v) => format!("{}: {} °C", s.label(), v),
         Some(v) if !s.is_temp() && v <= MAX_FAN_RPM => match duty {
             Some(d) => format!("{}: {} RPM, {}%", s.label(), v, d),
@@ -1771,6 +1773,8 @@ mod tests {
     fn sensor_formatting_rejects_garbage() {
         assert_eq!(format_sensor(Sensor::CpuTemp, Some(77), None), "CPU: 77 °C");
         assert_eq!(format_sensor(Sensor::CpuTemp, Some(0), None), "CPU: --");
+        assert_eq!(format_sensor(Sensor::GpuTemp, Some(0), None), "GPU: asleep");
+        assert_eq!(format_sensor(Sensor::GpuTemp, None, None), "GPU: --");
         assert_eq!(format_sensor(Sensor::CpuTemp, Some(255), None), "CPU: --");
         assert_eq!(format_sensor(Sensor::CpuFan, Some(0), None), "CPU fan: 0 RPM");
         assert_eq!(format_sensor(Sensor::CpuFan, Some(65535), Some(40)), "CPU fan: --");

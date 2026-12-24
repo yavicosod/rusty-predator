@@ -16,6 +16,9 @@ use windows::Win32::Security::{
     SetTokenInformation, TokenOwner, TokenUser, WinBuiltinAdministratorsSid, DISABLE_MAX_PRIVILEGE, PSID,
     SID_AND_ATTRIBUTES, TOKEN_ADJUST_DEFAULT, TOKEN_DUPLICATE, TOKEN_OWNER, TOKEN_QUERY, TOKEN_USER,
 };
+use windows::Win32::System::Diagnostics::ToolHelp::{
+    CreateToolhelp32Snapshot, Process32FirstW, Process32NextW, PROCESSENTRY32W, TH32CS_SNAPPROCESS,
+};
 use windows::Win32::System::Power::{GetSystemPowerStatus, SYSTEM_POWER_STATUS};
 use windows::Win32::System::Registry::{
     RegCloseKey, RegCreateKeyExW, RegGetValueW, RegSetValueExW, HKEY, HKEY_LOCAL_MACHINE, KEY_SET_VALUE, REG_DWORD,
@@ -136,16 +139,21 @@ pub fn battery_charging() -> bool {
 /// `protocol::running_gpu_mode`.
 #[must_use]
 pub fn display_adapter_ids() -> Vec<String> {
-    let mut ids = Vec::new();
+    display_adapters().into_iter().map(|(_, id)| id).collect()
+}
+
+/// Name and hardware ID of each display adapter output.
+fn display_adapters() -> Vec<(String, String)> {
+    let text = |s: &[u16]| String::from_utf16_lossy(&s[..s.iter().position(|&c| c == 0).unwrap_or(s.len())]);
+    let mut out = Vec::new();
     for i in 0..16 {
         let mut dd = DISPLAY_DEVICEW { cb: size_u32::<DISPLAY_DEVICEW>(), ..Default::default() };
         if !unsafe { EnumDisplayDevicesW(PCWSTR::null(), i, &raw mut dd, 0) }.as_bool() {
             break;
         }
-        let n = dd.DeviceID.iter().position(|&c| c == 0).unwrap_or(dd.DeviceID.len());
-        ids.push(String::from_utf16_lossy(&dd.DeviceID[..n]));
+        out.push((text(&dd.DeviceString), text(&dd.DeviceID)));
     }
-    ids
+    out
 }
 
 /// The GPU mode value (`GpuMode as u8`) chosen since Windows started, if any. The firmware's
@@ -225,6 +233,72 @@ pub fn firmware_ids() -> (String, String) {
     (get(w!("SystemProductName")), get(w!("BIOSVersion")))
 }
 
+/// Board, processor and display adapters, one per line. Names only, no serial numbers.
+#[must_use]
+pub fn hardware_names() -> String {
+    let bios = w!("HARDWARE\\DESCRIPTION\\System\\BIOS");
+    let get = |key, name| read_string(HKEY_LOCAL_MACHINE, key, name).unwrap_or_default();
+    let cpu = get(w!("HARDWARE\\DESCRIPTION\\System\\CentralProcessor\\0"), w!("ProcessorNameString"));
+    let mut out = format!(
+        "maker: {}\nfamily: {}\nboard: {} {}\nprocessor: {}\n",
+        get(bios, w!("SystemManufacturer")),
+        get(bios, w!("SystemFamily")),
+        get(bios, w!("BaseBoardProduct")),
+        get(bios, w!("BaseBoardVersion")),
+        cpu.trim()
+    );
+    // Windows lists an adapter once per output.
+    let mut adapters: Vec<String> =
+        display_adapters().iter().map(|(name, id)| format!("graphics: {name} ({id})\n")).collect();
+    adapters.sort();
+    adapters.dedup();
+    out.extend(adapters);
+    out
+}
+
+/// Running programs that also change fans, lights or power (Acer's own and a few others).
+#[must_use]
+pub fn rival_programs() -> Vec<String> {
+    let mut names = Vec::new();
+    // Not tasklist.exe: it can take half a minute.
+    unsafe {
+        let Ok(list) = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0) else { return names };
+        let list = Owned::new(list);
+        let mut p = PROCESSENTRY32W { dwSize: size_u32::<PROCESSENTRY32W>(), ..Default::default() };
+        let mut more = Process32FirstW(*list, &raw mut p).is_ok();
+        while more {
+            let len = p.szExeFile.iter().position(|&c| c == 0).unwrap_or(p.szExeFile.len());
+            names.push(String::from_utf16_lossy(&p.szExeFile[..len]));
+            more = Process32NextW(*list, &raw mut p).is_ok();
+        }
+    }
+    rivals_in(names)
+}
+
+fn rivals_in(mut names: Vec<String>) -> Vec<String> {
+    const PARTS: [&str; 12] = [
+        "predator",
+        "nitro",
+        "acer",
+        "pssvc",
+        "psagent",
+        "psadmin",
+        "accsvc",
+        "quickaccess",
+        "openrgb",
+        "signalrgb",
+        "fancontrol",
+        "afterburner",
+    ];
+    names.retain(|name| {
+        let name = name.to_lowercase();
+        !name.starts_with("rusty-predator") && PARTS.iter().any(|p| name.contains(p))
+    });
+    names.sort();
+    names.dedup();
+    names
+}
+
 /// Windows edition, version and build from the registry, e.g. "Windows 10 Home 24H2 (build
 /// 26100)" (Windows 11 still names itself 10 there; the build tells).
 #[must_use]
@@ -242,6 +316,12 @@ pub fn reveal_in_explorer(path: &std::path::Path) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn rivals_are_found_by_name() {
+        let names = ["PSSvc.exe", "rusty-predator.exe", "NitroSense.exe", "PSSvc.exe", "explorer.exe"];
+        assert_eq!(super::rivals_in(names.map(str::to_string).to_vec()), ["NitroSense.exe", "PSSvc.exe"]);
+    }
 
     #[test]
     fn size_u32_matches_size_of() {
