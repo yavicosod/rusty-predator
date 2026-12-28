@@ -691,3 +691,180 @@ fn backlight_timeout_uses_the_selector_from_smbios() {
     c.set_kb_timeout(30).unwrap();
     assert_eq!(c.hw.sets(), [(ApgeSetFunction, 0x1E64_0008_8802)]);
 }
+
+#[test]
+fn a_misc_setting_answered_with_its_own_index_was_taken() {
+    // The ANV16-41 answers a write with the input itself.
+    let mut c = laptop("Nitro ANV16-41", false);
+    c.hw.replies
+        .borrow_mut()
+        .extend([(1, 0x101), (0, 0x001)].map(|(v, out)| ((SetGamingMiscSetting, v << 8 | 1), out)));
+    c.set_turbo(true).unwrap();
+    assert!(c.settings.turbo);
+    c.set_turbo(false).unwrap();
+    // A refusal, and an echo of a value that wasn't stored, still fail.
+    c.hw.replies.borrow_mut().insert((SetGamingMiscSetting, 0x101), 0x1);
+    assert_eq!(c.set_turbo(true), Err(Error::Hw(SetGamingMiscSetting, FirmwareError::Unsupported)));
+    assert!(!c.settings.turbo);
+    c.hw.replies.borrow_mut().extend([((SetGamingMiscSetting, 0x101), 0x101), ((GetGamingMiscSetting, 1), 0)]);
+    assert_eq!(
+        c.write_misc(MiscSetting::Turbo, 1, 0xFE),
+        Err(Error::Hw(SetGamingMiscSetting, FirmwareError::Unsupported))
+    );
+}
+
+#[test]
+fn turbo_works_without_the_light_or_flag_the_firmware_refuses() {
+    for (product, flag) in [("Predator PH717-71", false), ("Predator PT917-71", false), ("Predator PH517-52", true)] {
+        let mut c = on_model(Mock::pt515(), product, false);
+        assert_eq!(c.caps.turbo_flag, flag, "{product}");
+        c.set_turbo(true).unwrap();
+        assert_eq!(c.effective_fan_mode(FanGroup::Cpu), FanMode::Max);
+        let sent = c.hw.sets().iter().any(|(m, i)| *m == SetGamingMiscSetting && i & 0xFF == 1);
+        assert_eq!(sent, flag, "{product}: misc 1 lands in another register or is refused");
+    }
+    let caps = |product| on_model(Mock::pt515(), product, false).caps;
+    assert!(!caps("Predator PH517-52").turbo_led && !caps("Predator PH717-71").turbo_led);
+    assert!(!caps("Nitro AN515-43").turbo_flag && caps("Nitro AN515-44").turbo_flag);
+}
+
+#[test]
+fn a_stale_status_in_front_of_the_sensor_list_is_ignored() {
+    let slots = |list: u64| {
+        let hw = Mock::pt515();
+        // Nobody has set a fan mode yet.
+        hw.replies.borrow_mut().extend([0x1, 0x8, 0x10].map(|slot| ((GetGamingFanBehavior, slot), 0)));
+        hw.replies.borrow_mut().insert((GetGamingSysInfo, 0), list);
+        Capabilities::detect(&hw, &GENERIC).fan_slots
+    };
+    assert_eq!((slots(0x0227 << 24), slots(0x0227 << 24 | 1)), (0b1001, 0b1001));
+    assert_eq!(slots(1), 0, "a refusal is no list");
+}
+
+#[test]
+fn a_third_fan_that_is_only_listed_is_not_shown() {
+    let caps = |product| {
+        let hw = Mock::pt515();
+        hw.replies.borrow_mut().extend([
+            ((GetGamingSysInfo, 0), 0x7_AF00_0002),
+            ((GetGamingSysInfo, 0x901), 0),
+            ((GetGamingFanBehavior, 0x10), 0),
+        ]);
+        Capabilities::detect(&hw, models::find(product, false))
+    };
+    for product in ["Nitro AN515-42", "Nitro AN515-43", "Nitro AN515-52", "Nitro AN515-53"] {
+        assert_eq!(caps(product).fan_slots, 0b1001, "{product}");
+        assert!(!caps(product).sensors.contains(&Sensor::Fan3), "{product}");
+    }
+    assert_eq!(caps("Predator PTX17-71").fan_slots, 0b1_1001, "a real one that nobody has set yet");
+}
+
+#[test]
+fn lights_that_are_not_there_are_hidden() {
+    let with = |product: &str, area: u8| {
+        let hw = Mock::pt515();
+        // Every zone answers, whatever the keyboard has.
+        hw.replies.borrow_mut().extend([((GetGamingRgbKb, 8), 0), ((GetGamingLedBehavior, 1), 0)]);
+        *hw.smbios.borrow_mut() = Some(smbios((2, 90), area, 2));
+        on_model(hw, product, true).caps
+    };
+    // Never more zones than SMBIOS says.
+    assert_eq!([1, 3, 4].map(|area| with("Predator PH16-73", area).zones), [0b1, 0b111, 0b1111]);
+    assert_eq!(with("Predator PHN16-I71", 4).zones, 0, "lit by its USB chip");
+    assert!(with("Predator PH16-71", 4).logo);
+    for product in ["Predator PT315-51", "Nitro AN515-54", "Nitro ANV16-71"] {
+        assert!(!with(product, 4).logo, "{product}");
+    }
+    // One of the two PH315-54 boards has a Turbo light and no CoolBoost.
+    let coolboost = |led: u64| {
+        let hw = Mock::pt515();
+        hw.replies.borrow_mut().insert((GetGamingLed, TURBO_LED_ID), led);
+        on_model(hw, "Predator PH315-54", false).caps.coolboost
+    };
+    assert_eq!([0, 1].map(coolboost), [false, true]);
+}
+
+#[test]
+fn helios_300_of_2019_timeout_and_win_key() {
+    let mut c = on_model(Mock::pt515(), "Predator PH315-52", false);
+    assert_eq!(c.caps.kb_timeouts(), [0, 30]);
+    // A time from older settings would switch it on and off by turns.
+    c.settings.kb_timeout = 120;
+    c.hw.replies.borrow_mut().insert((ApgeGetFunction, 0x8_8401), 0x1E00_0008_0000);
+    c.apply(part::KB_TIMEOUT).unwrap();
+    assert_eq!(c.hw.sets(), []);
+    // "Never" goes out with the brightness 0 the firmware gave, which is its off switch.
+    c.set_kb_timeout(0).unwrap();
+    assert_eq!(c.hw.sets(), [(ApgeSetFunction, 0x0008_8402)]);
+    // The first read says "locked" although the keys work: locking is sent anyway.
+    c.hw.replies.borrow_mut().insert((GetGamingProfile, 0), 0x0001_0000_0000_0000);
+    assert!(c.read_state().win_key);
+    c.set_win_key(false).unwrap();
+    assert_eq!(c.hw.sets(), [(SetGamingProfile, win_key_set_input(false))]);
+}
+
+#[test]
+fn every_fan_has_its_rule() {
+    let caps = |product| on_model(Mock::pt515(), product, false).caps;
+    for product in ["Predator PH16-71", "Predator PT314-52S", "Nitro AN16-41", "Nitro ANV17-I31", "Predator PH517-61"] {
+        assert_eq!((caps(product).fan_floor(), caps(product).fan_boost()), (30, None), "{product}");
+    }
+    for (product, step) in
+        [("Predator PH16-72", 1), ("Nitro ANV15-41", 1), ("Predator PHN16-72", 10), ("Nitro T9300", 10)]
+    {
+        assert_eq!((caps(product).fan_floor(), caps(product).fan_boost()), (0, Some(step)), "{product}");
+    }
+    // The firmware scales the stored speed when the mode is set, so the speed has to be last.
+    let mut c = on_model(Mock::pt515(), "Predator PH16-72", false);
+    c.set_fan_mode(FanGroup::Cpu, FanMode::Custom).unwrap();
+    assert_eq!(c.hw.sets().last().unwrap().0, SetGamingFanSpeed);
+    for m in models::MODELS {
+        let kinds = |q: &Quirk| matches!(q, Quirk::FanBoost(_) | Quirk::FanDuty(_) | Quirk::MeasuredFanSpeed);
+        assert!(m.quirks.iter().filter(|q| kinds(q)).count() <= 1, "{:?}", m.codes);
+    }
+}
+
+#[test]
+fn eco_goes_through_quiet_where_it_has_no_power_limits() {
+    let mode = |value: u64| (SetGamingMiscSetting, value << 8 | 0xB);
+    let (quiet, balanced, eco) = (mode(0), mode(1), mode(6));
+    let from_turbo = |product: &str| {
+        let mut c = laptop(product, true);
+        c.hw.replies.borrow_mut().insert((GetGamingMiscSetting, 0xB), 0x500);
+        c.set_op_mode(OpMode::Eco).unwrap();
+        assert_eq!(c.op_mode, Some(OpMode::Eco));
+        c.hw.sets()
+    };
+    for code in ["AN14-41", "ANV16-41", "ANV16-42", "ANV16-61", "ANV17-41", "ANV17-61"] {
+        assert_eq!(from_turbo(&format!("Nitro {code}")), [quiet, eco], "{code}");
+    }
+    assert_eq!(from_turbo("Predator PHN16-71"), [eco]);
+    assert_eq!(from_turbo("Predator PHN16-72"), [balanced, eco]);
+    // Already in Quiet: once is enough. Other modes go the usual way.
+    let mut c = laptop("Nitro ANV16-41", true);
+    c.hw.replies.borrow_mut().insert((GetGamingMiscSetting, 0xB), 0);
+    c.set_op_mode(OpMode::Eco).unwrap();
+    assert_eq!(c.hw.sets(), [eco]);
+    c.set_op_mode(OpMode::Balanced).unwrap();
+    assert_eq!(c.hw.sets()[0], balanced);
+}
+
+#[test]
+fn sliding_the_keyboard_shut_lowers_gpu_level_turbo() {
+    let gpu = |level: u64| (SetGamingMiscSetting, level << 8 | 5);
+    let slide = |c: &Controller<Mock>, open: u64, level: u64| {
+        c.hw.replies
+            .borrow_mut()
+            .extend([((GetGamingMiscSetting, 3), open << 8), ((GetGamingMiscSetting, 5), level << 8)]);
+        c.keyboard_slid().unwrap();
+        c.hw.sets()
+    };
+    let mut c = on_model(Mock::pt515(), "Predator PH717-71", false);
+    assert_eq!(slide(&c, 0, 0), [], "no Turbo, nothing to lower");
+    c.settings.turbo = true;
+    assert_eq!(slide(&c, 0, 2), [gpu(1)]);
+    assert_eq!(slide(&c, 1, 1), [gpu(2)]);
+    let mut other = on_model(Mock::pt515(), "Predator PT515-51", false);
+    other.settings.turbo = true;
+    assert_eq!(slide(&other, 0, 0), []);
+}

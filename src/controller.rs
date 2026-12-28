@@ -225,6 +225,10 @@ impl Capabilities {
         };
         // Some firmware answers 0 for a sensor it doesn't have; its list tells.
         let list = b.call(Method::GetGamingSysInfo, SENSOR_LIST_GET).unwrap_or(0);
+        // The AN515-42, AN515-43, AN515-52 and AN515-53 leave the status of an earlier call in front of the list.
+        let list = if list >> 24 == 0 { list } else { list & !0xFF };
+        // Sensor id n is bit n + 23.
+        let list = if model.has(Quirk::NoFan3) { list & !(1 << (Sensor::Fan3 as u64 + 23)) } else { list };
         c.detect_fans(b, list);
         for s in Sensor::ALL {
             let reading = query(b, Method::GetGamingSysInfo, s.input(), decode_sensor);
@@ -245,10 +249,11 @@ impl Capabilities {
         let ok = |m, input| exec(b, m, input).is_ok();
         // From interface 2.86 `SetGamingLED` takes a byte array whose Turbo-LED layout is not
         // confirmed; there the LED is left to the firmware.
-        c.turbo_led = ok(Method::GetGamingLed, TURBO_LED_ID) && !c.smbios.at_least(2, 86);
+        let led_answers = ok(Method::GetGamingLed, TURBO_LED_ID);
+        c.turbo_led = led_answers && !c.smbios.at_least(2, 86) && !model.has(Quirk::NoTurboLed);
         // Firmware that lacks a misc setting may answer 0xFF instead of refusing.
         let misc = |idx: MiscSetting| query(b, Method::GetGamingMiscSetting, idx as u64, decode_misc).ok();
-        c.turbo_flag = matches!(misc(MiscSetting::Turbo), Some(0 | 1));
+        c.turbo_flag = !model.has(Quirk::NoTurboFlag) && matches!(misc(MiscSetting::Turbo), Some(0 | 1));
         let max_oc = if model.has(Quirk::SlidingKeyboard) { 3 } else { 2 };
         c.gpu_oc = !model.has(Quirk::NoGpuOc) && misc(MiscSetting::GpuOc).is_some_and(|v| v & 0x0F <= max_oc);
         c.lcd_overdrive = !model.has(Quirk::NoLcdOverdrive)
@@ -279,7 +284,8 @@ impl Capabilities {
         // Function 7 also answers where it is the operating mode or nothing at all; what it offers
         // tells (byte 1, from interface 2.62 bit 0 of byte 2). Older firmware may refuse to say.
         let offered = b.call(Method::ApgeGetFunction, 7).ok().filter(|&out| byte(out, 0) == 0);
-        c.coolboost = !model.has(Quirk::NoFunction7)
+        let no_coolboost = model.has(Quirk::NoFunction7) || (led_answers && model.has(Quirk::NoCoolBoostWithTurboLed));
+        c.coolboost = !no_coolboost
             && offered.is_none_or(|out| byte(out, 1) == 1 || byte(out, 2) & 1 != 0)
             && query(b, Method::ApgeGetFunction, COOLBOOST_GET, decode_coolboost).is_ok();
         c.win_key =
@@ -290,7 +296,7 @@ impl Capabilities {
             .ok()
             .and_then(|outs| decode_battery_limit(&outs))
             .is_some();
-        c.logo = ok(Method::GetGamingLedBehavior, LOGO_ID);
+        c.logo = !model.has(Quirk::NoLogo) && ok(Method::GetGamingLedBehavior, LOGO_ID);
         // The layout comes back as `uint8[]`; value 2 of SMBIOS 0x17 is a USB light bar (HID).
         if c.smbios.entry(ENTRY_LIGHT_BAR) == Some(1) && !model.has(Quirk::NoLightBar) {
             let wide = c.smbios.at_least(2, 91);
@@ -343,7 +349,8 @@ impl Capabilities {
     /// The keyboard's colour zones and the layout of its lighting record. SMBIOS says whether there
     /// are zones at all: a per-key keyboard (area 0) is a USB device (`hid`), and one with a single
     /// colour has none. From interface 2.86 some firmware sets the zones but can't read them back;
-    /// there SMBIOS gives their number, as long as the lighting record answers.
+    /// there SMBIOS gives their number, as long as the lighting record answers. Other firmware answers
+    /// for zones the keyboard doesn't have, so there are never more than SMBIOS says.
     fn detect_keyboard<B: Backend + ?Sized>(&mut self, b: &B) {
         let newer = self.smbios.at_least(2, 86);
         let layout = self.model.find(|q| if let Quirk::Layout(l) = q { Some(l) } else { None });
@@ -362,6 +369,9 @@ impl Capabilities {
             if b.get_bytes(Method::GetGamingKbBacklight, 1).is_ok_and(|record| record.len() >= 8) {
                 self.zones = (1 << zones) - 1;
             }
+        }
+        if let Some(zones @ 1..=4) = area {
+            self.zones &= (1 << zones) - 1;
         }
         // Lighting effects ride on the same firmware block as the zone colors.
         self.kb_effects = self.zones != 0;
@@ -387,6 +397,9 @@ impl Capabilities {
     /// The backlight timeouts offered, in combo-box order.
     #[must_use]
     pub fn kb_timeouts(&self) -> &'static [u8] {
+        if self.model.has(Quirk::TimeoutOnOff) {
+            return &KB_TIMEOUTS[..2];
+        }
         &KB_TIMEOUTS[usize::from(self.model.has(Quirk::NoNeverTimeout))..]
     }
 
@@ -944,7 +957,7 @@ impl<B: Backend> Controller<B> {
 
     /// The mode's own firmware calls. Misc-setting firmware may step Intel's power profile up or down
     /// from where it is, and only Balanced sets it outright (AN515-57), so other modes are set from
-    /// Balanced there.
+    /// Balanced there. Eco is set from Quiet where it has no power limits of its own.
     fn send_op_mode(&mut self, mode: OpMode) -> Result<()> {
         let t = self.caps.op_transport.ok_or(Error::NotPresent("Operating modes"))?;
         if t == OpTransport::EcHid {
@@ -959,12 +972,19 @@ impl<B: Backend> Controller<B> {
             OpTransport::Misc => Method::SetGamingMiscSetting,
             OpTransport::Apge | OpTransport::EcHid => Method::ApgeSetFunction,
         };
-        if t == OpTransport::Misc && mode != OpMode::Balanced && !self.caps.model.has(Quirk::DirectModes) {
+        let first = if mode == OpMode::Eco && self.caps.model.has(Quirk::EcoKeepsLimits) {
+            Some(OpMode::Quiet)
+        } else if mode != OpMode::Balanced && !self.caps.model.has(Quirk::DirectModes) {
+            Some(OpMode::Balanced)
+        } else {
+            None
+        };
+        if let Some(first) = first.filter(|_| t == OpTransport::Misc) {
             let current = query(&self.hw, Method::GetGamingMiscSetting, MiscSetting::OpMode as u64, decode_misc);
-            if current.ok().and_then(|v| t.mode(v)) != Some(OpMode::Balanced) {
-                let balanced = t.set_input(OpMode::Balanced).ok_or(Error::NotPresent("This operating mode"))?;
-                exec(&self.hw, method, balanced)?;
-                self.op_mode = Some(OpMode::Balanced);
+            if current.ok().and_then(|v| t.mode(v)) != Some(first) {
+                let input = t.set_input(first).ok_or(Error::NotPresent("This operating mode"))?;
+                exec(&self.hw, method, input)?;
+                self.op_mode = Some(first);
             }
         }
         exec(&self.hw, method, input)?;
@@ -1370,7 +1390,7 @@ impl<B: Backend> Controller<B> {
             let now = query(hw, Method::GetGamingMiscSetting, input, decode_misc)?;
             if self.caps.boot_shown(now) != Some(self.settings.boot_animation) {
                 let want = u8::from(self.settings.boot_animation);
-                exec(hw, Method::SetGamingMiscSetting, misc_input(MiscSetting::BootAnimation, want))?;
+                self.write_misc(MiscSetting::BootAnimation, want, 0xFF)?;
             }
         }
         if parts & part::KB_TIMEOUT != 0 && self.caps.kb_timeout_ec {
@@ -1384,7 +1404,9 @@ impl<B: Backend> Controller<B> {
             let selector = self.caps.kb_timeout_selector;
             let (brightness, secs) =
                 query(hw, Method::ApgeGetFunction, kb_timeout_get_input(selector), decode_kb_timeout)?;
-            let refused = self.settings.kb_timeout == 0 && self.caps.model.has(Quirk::NoNeverTimeout);
+            // Where the model limits the choice, a value from another laptop's settings isn't sent.
+            let offered = self.caps.kb_timeouts();
+            let refused = offered.len() < KB_TIMEOUTS.len() && !offered.contains(&self.settings.kb_timeout);
             if secs != self.settings.kb_timeout && !refused {
                 // The firmware stores brightness in the same call: send back what it holds.
                 let input = kb_timeout_set_input(selector, brightness, self.settings.kb_timeout);
@@ -1402,7 +1424,7 @@ impl<B: Backend> Controller<B> {
         }
         if parts & part::WIN_KEY != 0 && self.caps.win_key {
             let on = query(hw, Method::GetGamingProfile, PROFILE_GET, decode_win_key)?;
-            if on != self.settings.win_key {
+            if on != self.settings.win_key || self.caps.model.has(Quirk::WinKeyReadsLocked) {
                 exec(hw, Method::SetGamingProfile, win_key_set_input(self.settings.win_key))?;
             }
         }
@@ -1415,9 +1437,22 @@ impl<B: Backend> Controller<B> {
     fn set_misc(&self, idx: MiscSetting, want: u8, mask: u8) -> Result<()> {
         let cur = byte(exec(&self.hw, Method::GetGamingMiscSetting, idx as u64)?, 0) & mask;
         if cur != want {
-            exec(&self.hw, Method::SetGamingMiscSetting, misc_input(idx, want))?;
+            self.write_misc(idx, want, mask)?;
         }
         Ok(())
+    }
+
+    /// Write a misc setting. Some firmware (PT315-51, ANV16-41) answers with the input itself, so the
+    /// index stands where the status belongs; there the value read back decides.
+    fn write_misc(&self, idx: MiscSetting, value: u8, mask: u8) -> Result<()> {
+        let (method, input) = (Method::SetGamingMiscSetting, misc_input(idx, value));
+        let out = self.hw.call(method, input)?;
+        let Err(e) = check(out) else { return Ok(()) };
+        let read = || query(&self.hw, Method::GetGamingMiscSetting, idx as u64, decode_misc);
+        if out & 0xFFFF == input && read().is_ok_and(|v| v & mask == value) {
+            return Ok(());
+        }
+        Err(Error::Hw(method, e))
     }
 
     /// The keyboard lighting: the record with the effect and, for Static, the zone colours. Later
@@ -2116,6 +2151,18 @@ impl<B: Backend> Controller<B> {
                 .is_ok_and(|v| v.trailing_zeros() >= 4)
     }
 
+    /// The PH717-71's keyboard was slid open or shut: `apply` lowers GPU level Turbo while it is shut and
+    /// raises it again.
+    ///
+    /// # Errors
+    /// A firmware or WMI failure (`Error::Hw`, `Error::Wmi`).
+    pub fn keyboard_slid(&self) -> Result<()> {
+        if self.caps.model.has(Quirk::SlidingKeyboard) && self.effective_gpu_oc() == GpuOc::Turbo {
+            self.apply(part::GPU)?;
+        }
+        Ok(())
+    }
+
     /// Launch Manager mode on or off. While it is on, the Turbo button sends an `APGeEvent`.
     ///
     /// # Errors
@@ -2421,7 +2468,8 @@ impl<B: Backend> Controller<B> {
         }
         if self.caps.win_key {
             // Unknown reads as working keys, so the window never shows them locked by mistake.
-            s.win_key = query(hw, Method::GetGamingProfile, PROFILE_GET, decode_win_key).ok() != Some(false);
+            s.win_key = self.caps.model.has(Quirk::WinKeyReadsLocked)
+                || query(hw, Method::GetGamingProfile, PROFILE_GET, decode_win_key).ok() != Some(false);
         }
         if self.caps.kb_timeout_ec {
             if let Some((_, secs)) = self.ec_hid.as_ref().and_then(EcHid::backlight) {

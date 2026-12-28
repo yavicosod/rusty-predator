@@ -959,7 +959,8 @@ pub const LIGHT_BAR_ON_LEGACY: u64 = 0xFFF5_0000_0000_0010;
 /// `SetGamingLED` byte array switching every zone of `bar` on or off, from interface 2.86 (Acer
 /// `SetLightBarOnOff286` / `291`, OpenSense `OnOffArray`): byte 0 = 0x10, the bars' fields from byte 6
 /// (one byte each, 12 bytes; from 2.91 two bytes each, 16 bytes), field `01` on and `00` off, the
-/// other bars `0xFF` (unchanged).
+/// fields of zones it doesn't have `11` (Compal firmware refuses the array otherwise) and the other
+/// bars `0xFF` (unchanged).
 #[must_use]
 pub fn light_bar_switch(bar: LightBar, on: bool, wide: bool) -> Vec<u8> {
     let per = if wide { 2 } else { 1 };
@@ -967,7 +968,8 @@ pub fn light_bar_switch(bar: LightBar, on: bool, wide: bool) -> Vec<u8> {
     v[0] = 0x10;
     v[6..6 + 4 * per].fill(0xFF);
     let max_zones: u8 = if wide { 8 } else { 4 };
-    let fields: u16 = if on { (0..u16::from(bar.zones.min(max_zones))).fold(0, |w, z| w | 1 << (2 * z)) } else { 0 };
+    let zones = 0..bar.zones.min(max_zones);
+    let fields = zones.fold(u16::MAX, |w, z| w & !(3 << (2 * z)) | u16::from(on) << (2 * z));
     let i = 6 + per * bar.id.trailing_zeros() as usize;
     v[i..i + per].copy_from_slice(&fields.to_le_bytes()[..per]);
     v
@@ -1673,10 +1675,15 @@ pub enum HwEvent {
     /// `[8, state]`: the adapter was plugged in or out (0 battery, 1 barrel, 4 USB-C), and `[9, _]`:
     /// the higher operating modes became allowed or not (`POWER_STATE_GET`).
     PowerChanged,
+    /// `[6, 0, 0, mode]`: the operating mode changed (ANV17-I31, instead of a mode key event).
+    ModeChanged,
+    /// `[0x0C, open]`: the PH717-71's keyboard was slid open or shut.
+    KeyboardSlid,
     /// `[0x0B, ok]`: a battery calibration ended (which also switches the charge limit off).
     BatteryChanged,
     /// Hotkeys the firmware or Windows handles itself: `[1, _]` keyboard backlight, touchpad, panel
-    /// and others, `[2, _]`, `[4, _]` screen brightness, `[6, _]` Dust Defender, `[0x10, _]` charging.
+    /// and others, `[2, _]`, `[4, _]` screen brightness, `[5, _]` USB-C and posture, `[6, _]` Dust Defender,
+    /// `[7, 1 | 2]` macro keys, `[0x10, _]` charging.
     Handled,
     /// Anything else: the first two bytes.
     Other(u8, u8),
@@ -1736,8 +1743,10 @@ pub fn decode_event(detail: &[u8]) -> Option<HwEvent> {
         [7, 4, ..] => Some(HwEvent::TurboKey),
         [7, 5, ..] => Some(HwEvent::ModeKey),
         [8 | 9, _, ..] => Some(HwEvent::PowerChanged),
+        [6, 0, ..] => Some(HwEvent::ModeChanged),
         [0x0B, _, ..] => Some(HwEvent::BatteryChanged),
-        [1 | 2 | 4 | 6 | 0x10, _, ..] => Some(HwEvent::Handled),
+        [0x0C, _, ..] => Some(HwEvent::KeyboardSlid),
+        [1 | 2 | 4 | 5 | 6 | 0x10, _, ..] | [7, 1 | 2, ..] => Some(HwEvent::Handled),
         [a, b, ..] => Some(HwEvent::Other(*a, *b)),
         _ => None,
     }
@@ -2040,12 +2049,12 @@ mod tests {
         assert_eq!(decode_light_bars(&[0; 3], false), []);
 
         let right = LightBar { id: 4, zones: 3 };
-        assert_eq!(light_bar_switch(right, true, false), [0x10, 0, 0, 0, 0, 0, 0xFF, 0xFF, 0x15, 0xFF, 0, 0]);
-        assert_eq!(light_bar_switch(right, false, false)[8], 0);
+        assert_eq!(light_bar_switch(right, true, false), [0x10, 0, 0, 0, 0, 0, 0xFF, 0xFF, 0xD5, 0xFF, 0, 0]);
+        assert_eq!(light_bar_switch(right, false, false)[8], 0xC0);
         let rear = LightBar { id: 8, zones: 5 };
         assert_eq!(
             light_bar_switch(rear, true, true),
-            [0x10, 0, 0, 0, 0, 0, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0x55, 0x01, 0, 0]
+            [0x10, 0, 0, 0, 0, 0, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0x55, 0xFD, 0, 0]
         );
         // R 0x11, G 0x22, B 0x33 on the right bar's zone 2: bar 4 in byte 4, zone bit 2 in byte 5.
         assert_eq!(light_bar_color_input(right, 2, Rgb::new(0x11, 0x22, 0x33)), 0x0204_3322_1100);
@@ -2966,7 +2975,10 @@ mod tests {
     fn event_edge_cases() {
         assert_eq!(decode_event(&[1]), None);
         assert_eq!(decode_event(&[4]), None);
-        for first in [1, 2, 4, 6, 0x10] {
+        assert_eq!(decode_event(&[6, 0, 0, 3]), Some(HwEvent::ModeChanged));
+        assert_eq!(decode_event(&[0x0C, 1]), Some(HwEvent::KeyboardSlid));
+        assert_eq!([1, 2].map(|key| decode_event(&[7, key, 3])), [Some(HwEvent::Handled); 2]);
+        for first in [1, 2, 4, 5, 6, 0x10] {
             assert_eq!(decode_event(&[first, 7]), Some(HwEvent::Handled), "{first}");
         }
         assert_eq!(decode_event(&[8, 4]), Some(HwEvent::PowerChanged));

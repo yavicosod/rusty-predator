@@ -102,9 +102,20 @@ Two quirks:
 - **GPU level Turbo is Turbo mode.** Writing a misc value the firmware already holds can act like
   a Turbo button press, so Rusty Predator only writes values that differ.
 
+On the PT315-51, ANV16-41, ANV16-42, ANV16-61, ANV17-41 and ANV17-61 `SetGamingMiscSetting` answers with its
+own input, so the index stands in the status byte although the value was stored. Rusty Predator then reads
+it back. On the PT917-71 and AN515-43 index 1 must not be written: it lands in another register.
+
 **Never send `GetFunction(0x0A)` to the PT515-51:** its firmware writes one byte to physical address 0.
 Elsewhere it reports the adapter (byte 1: 0 none, 1 barrel, 4 USB-C). It is safe where SMBIOS `0xAC`
 entry `0x0E` has bit 2 or 3 set.
+
+**Never send `GetGamingLEDColor(3)`** to the AN515-43, AN515-54, AN517-51, AN715-51, PT315-51 or PT917-71: their
+firmware writes to physical address 0.
+
+**Eco on the AN14-41, ANV16-41, ANV16-42, ANV16-61, ANV17-41 and ANV17-61:** misc 11 sets the CPU and GPU power
+limits for the values 0, 1, 4 and 5. Value 6 (Eco) is only stored, so the limits stay those of the mode
+before. Rusty Predator writes 0 first.
 
 ## Profile word: `GetGamingProfile` / `SetGamingProfile`
 
@@ -199,17 +210,22 @@ reads it back in byte 4 of the array.
 
 **Keyboard type:** SMBIOS `0xAC` entry `0x08` is the area (0 per-key; 1, 3 or 4 zones), `0x0A` the
 color (1 single, 2 RGB). Some Quanta firmware (ANV15-51) refuses `GetGamingRgbKb`; the zone count
-then comes from here. On the PHN16-73 it answers, but only the brightness has an effect.
+then comes from here. Other firmware answers for zone 4 although the keyboard has fewer. On the
+PHN16-73, PHN16-I71, PHN18-I71, PHN16S-I71, PH18-I71, AN16-61, AN16S-61 and AN18-61 it answers, but only the
+brightness has an effect: an ENE KB5130 (USB `0CF2:5130`) lights the keyboard.
 
 **Backlight timeout selector:** the SMBIOS `0xAA` entry with an id in `0x81`-`0x9F` and value 8;
 `0x84` when the table has none.
 
 **Sensor list:** `GetGamingSysInfo(0)`, bits 24 on, bit n = sensor id n + 1. Some firmware answers 0
-instead of an error for a missing sensor. The PT515-51 leaves its fan 3 out of the list.
+instead of an error for a missing sensor. The PT515-51 leaves its fan 3 out of the list. On the AN515-43,
+AN515-52 and AN515-53 the status byte in front of the list is that of an earlier call, and there and on the
+AN515-42 the list names a fan 3 that is not there.
 
 **Custom fan speed:** the percentage goes out as is on every model but the PT515-51. Depending on the
-controller it is the fan's duty (PH717-71, PHN16-71, one ANV15-51 board) or a boost over Auto (AN515-57,
-AN515-58, AN517-55, PHN18-71: `auto + p/10 × (100 − auto)/10`; also PH315-53, PT515-52, PHN16-73).
+controller it is the fan's duty (PHN16-71), a boost over Auto in 10 % steps (AN515-58:
+`auto + p/10 × (100 − auto)/10`) or in 1 % steps (PHN16-73), or a minimum (PT315-51).
+[Supported laptops](supported-laptops.md) says which model has which.
 Fan mode 0 is a fan never set, which runs on Auto. On the AN515-58 the controller ignores Max, Custom,
 operating modes and keyboard lighting after a cold start until any `GetGamingSysInfo` call.
 
@@ -248,7 +264,8 @@ Their writes need Experimental features.
   5-8 (one byte each), or 5-12 from interface 2.91 (two each). Every 2-bit field that is not `11`
   is a zone.
 - On/off: `SetGamingLED(0xFFF5000000000010)` below 2.86. From 2.86 a 12- or 16-byte array: byte 0
-  `0x10`, the bar's fields from byte 6 (`01` on, `00` off), the other bars `0xFF`.
+  `0x10`, the bar's fields from byte 6 (`01` on, `00` off, `11` for zones it doesn't have; Compal
+  firmware refuses the array otherwise), the other bars `0xFF`.
 - Zone colour: `SetGamingRgbKb(R<<8 | G<<16 | B<<24 | bar<<32 | 1<<(39+zone))`, bar 1/2/4/8, zone
   from 1.
 - Effects: `SetGamingKBBacklight` record `{effect, speed 1-5, brightness, 0, direction, R, G, B,

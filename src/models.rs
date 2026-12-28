@@ -55,6 +55,9 @@ pub enum Quirk {
     /// The firmware stores a mode as is. Elsewhere it may step from the current one, so a mode is
     /// set from Balanced (`Controller::set_op_mode`).
     DirectModes,
+    /// The BIOS sets the CPU and GPU power limits for every mode but Eco, which keeps those of the mode
+    /// before it: Quiet goes first.
+    EcoKeepsLimits,
     /// Misc setting 2 answers, but there is no GPU switch.
     NoGpuMode,
     /// It has the GPU switch although its firmware refuses the list of GPU modes (misc 9).
@@ -74,10 +77,24 @@ pub enum Quirk {
     NoChargeWindow,
     /// LCD overdrive answers, but does nothing or causes trouble.
     NoLcdOverdrive,
+    /// The lid logo answers, but there is none. On some of these the call changes keyboard colours.
+    NoLogo,
+    /// `SetGamingLED` refuses the values the others take for the Turbo light.
+    NoTurboLed,
+    /// The Turbo flag (misc 1) answers, but a write is refused or lands in another register.
+    NoTurboFlag,
+    /// The sensor list names a third fan that isn't there.
+    NoFan3,
+    /// `CoolBoost` does nothing on the boards that have a Turbo light.
+    NoCoolBoostWithTurboLed,
     /// The boot animation setting causes trouble.
     NoBootAnimation,
     /// The Windows key lock doesn't reach the keyboard.
     NoWinKey,
+    /// The Windows keys read as locked until the lock has been set once.
+    WinKeyReadsLocked,
+    /// The backlight timeout is off or 30 s, nothing else: another time turns it on and off by turns.
+    TimeoutOnOff,
     /// The backlight timeout does nothing or turns the keyboard dark until the next restart.
     NoKbTimeout,
     /// The backlight timeout "Never" turns the keyboard dark after a few seconds.
@@ -169,10 +186,11 @@ const fn group(codes: &'static [&'static str], evidence: Evidence, quirks: &'sta
 use Evidence::{Listed, Reported, Reviewed, Tested};
 use OpMode::{Balanced, Eco, Performance, Quiet};
 use Quirk::{
-    BlackResets, DimRed, DirectModes, FanBoost, FanDuty, FnLock, GpuModeUnlisted, Layout, MeasuredFanSpeed,
-    MoreEffects, NoBootAnimation, NoChargeWindow, NoFunction7, NoGpuMode, NoGpuOc, NoKbLighting, NoKbTimeout,
-    NoLcdOverdrive, NoLightBar, NoMiscModes, NoNeverTimeout, NoWinKey, NoZoneSwitch, OnlyModes, PlainBrightness,
-    PlainZones, RgbKeyboard, SlidingKeyboard, StaticLast, TurboKeyActs, TurboKeyToggles,
+    BlackResets, DimRed, DirectModes, EcoKeepsLimits, FanBoost, FanDuty, FnLock, GpuModeUnlisted, Layout,
+    MeasuredFanSpeed, MoreEffects, NoBootAnimation, NoChargeWindow, NoCoolBoostWithTurboLed, NoFan3, NoFunction7,
+    NoGpuMode, NoGpuOc, NoKbLighting, NoKbTimeout, NoLcdOverdrive, NoLightBar, NoLogo, NoMiscModes, NoNeverTimeout,
+    NoTurboFlag, NoTurboLed, NoWinKey, NoZoneSwitch, OnlyModes, PlainBrightness, PlainZones, RgbKeyboard,
+    SlidingKeyboard, StaticLast, TimeoutOnOff, TurboKeyActs, TurboKeyToggles, WinKeyReadsLocked,
 };
 
 /// The lighting record of `NitroSense` 3, on the Nitros it was made for.
@@ -190,81 +208,77 @@ pub static MODELS: &[Model] = &[
     group(&["PT515-52"], Reviewed, &[FanBoost(1), NoKbTimeout, NoKbLighting, GpuModeUnlisted, TurboKeyActs]),
     // BIOS 2.04. One of its two boards adds in steps of 10 %, the other takes the higher of the two.
     group(&["PH315-53"], Reviewed, &[FanBoost(10)]),
-    group(&["PH315-52", "PH315-54"], Reported, &[]),
-    group(&["PH317-53", "PT315-51"], Listed, &[]),
+    group(&["PH315-52", "PH317-53", "PH317-54"], Reviewed, &[TimeoutOnOff, WinKeyReadsLocked]),
+    // Two kinds of board under one name: those with a Turbo light have no CoolBoost.
+    group(&["PH315-54", "PT315-53"], Reviewed, &[FanBoost(10), NoCoolBoostWithTurboLed]),
+    group(&["PT315-51"], Reviewed, &[NoLogo]),
     // Linux facer pull request 311, tested on the laptop.
-    group(&["PH315-55", "PH315-55S"], Reported, &[TurboKeyToggles, NoGpuOc]),
+    group(&["PH315-55", "PH315-55S"], Reviewed, &[TurboKeyToggles, NoGpuOc, FanBoost(10)]),
+    group(&["PH317-56", "PT516-51S", "PT516-52S"], Reviewed, &[FanBoost(10)]),
     // HW_Support.ini: ZoneColorAdjust R = 0.8, and none of the settings hidden here.
     group(
         &["PH517-51", "PH517-61"],
-        Listed,
-        &[DimRed(80), PlainZones, NoLcdOverdrive, NoBootAnimation, NoKbTimeout, NoGpuMode, NoGpuOc],
+        Reviewed,
+        &[DimRed(80), PlainZones, NoLcdOverdrive, NoBootAnimation, NoKbTimeout, NoGpuMode, NoGpuOc, FanDuty(30)],
     ),
+    // Its Turbo light takes other values than the rest; the Turbo flag lights it too.
+    group(&["PH517-52"], Reviewed, &[FanDuty(30), NoTurboLed]),
     // BIOS 1.10 (OpenSense): its keyboard is a USB one, which none of these settings reach. The 30 %
     // floor is this app's: OpenSense guards the speed by temperature instead.
     group(
         &["PH717-71"],
         Reviewed,
-        &[NoMiscModes, NoLcdOverdrive, NoWinKey, NoKbTimeout, NoKbLighting, FanDuty(30), SlidingKeyboard],
-    ),
-    // The same kind of keyboard (PredatorSense 3); no firmware of it was read.
-    group(&["PT917-71"], Listed, &[NoKbLighting, NoWinKey, NoKbTimeout, NoLcdOverdrive, NoGpuMode]),
-    // The Linux driver's table.
-    group(
         &[
-            "PT316-51S",
-            "PH314-51S",
-            "PH314-52S",
-            "PH317-54",
-            "PH317-56",
-            "PH517-52",
-            "PH717-72",
-            "PT314-51",
-            "PT314-52S",
-            "PT315-52",
-            "PT315-53",
-            "PT316-51",
-            "PT516-51S",
-            "PT516-52S",
+            NoMiscModes,
+            NoLcdOverdrive,
+            NoWinKey,
+            NoKbTimeout,
+            NoKbLighting,
+            FanDuty(30),
+            SlidingKeyboard,
+            NoTurboLed,
+            NoTurboFlag,
         ],
-        Reported,
-        &[],
     ),
+    // The same kind of keyboard (PredatorSense 3).
+    group(&["PT917-71"], Reviewed, &[NoKbLighting, NoWinKey, NoKbTimeout, NoLcdOverdrive, NoGpuMode, NoTurboFlag]),
+    group(&["PT314-52S", "PT316-51S"], Reviewed, &[FanDuty(30)]),
     // It stores the colours, but draws them only after a raw controller write.
-    group(&["PT314-51S"], Reported, &[NoKbLighting]),
+    group(&["PT314-51S"], Reviewed, &[NoKbLighting, FanBoost(10)]),
+    group(&["PT315-52"], Reviewed, &[]),
+    // The Linux driver's table.
+    group(&["PH314-51S", "PH314-52S", "PH717-72", "PT314-51", "PT316-51"], Reported, &[]),
     // ---- Nitro 2018-2022: NitroSense 3
-    group(
-        &[
-            "AN515-43",
-            "AN515-51S",
-            "AN515-56",
-            "AN517-51",
-            "AN517-52",
-            "AN517-53",
-            "AN715-41",
-            "AN715-51",
-            "AN715-52",
-            "N9500-A",
-            "T9300",
-        ],
-        Listed,
-        &[NITRO3],
-    ),
+    group(&["AN515-51S", "AN715-41"], Listed, &[NITRO3]),
+    group(&["AN715-52", "N9500-A"], Reviewed, &[NITRO3]),
+    group(&["AN515-43"], Reviewed, &[NITRO3, NoTurboFlag, NoLogo, NoFan3]),
+    group(&["AN517-51", "AN715-51"], Reviewed, &[NITRO3, NoLogo]),
+    // The AN517-52 has two kinds of board like the PH315-53.
+    group(&["AN515-56", "AN517-41", "AN517-52", "AN517-53", "AN517-54", "T9300"], Reviewed, &[NITRO3, FanBoost(10)]),
     // 2018: NitroSense offers them fans, CoolBoost and the Windows key only.
-    group(&["AN515-42", "AN515-52", "AN515-53"], Listed, &[NoKbLighting, NoKbTimeout, NoLcdOverdrive, NoGpuMode]),
+    group(
+        &["AN515-42", "AN515-52", "AN515-53"],
+        Reviewed,
+        &[NoKbLighting, NoKbTimeout, NoLcdOverdrive, NoGpuMode, NoLogo, NoFan3],
+    ),
     // OpenSense measured its fans.
-    group(&["AN515-57"], Reported, &[NITRO3, MoreEffects, FanBoost(10), PlainBrightness]),
-    group(&["AN517-41", "AN517-54"], Reported, &[NITRO3]),
-    group(&["AN515-44", "AN515-55"], Reported, &[NITRO3, StaticLast]),
+    group(&["AN515-57"], Reviewed, &[NITRO3, MoreEffects, FanBoost(10), PlainBrightness]),
+    group(&["AN515-44"], Reviewed, &[NITRO3, StaticLast]),
+    // Two kinds of board like the PH315-53.
+    group(&["AN515-55"], Reviewed, &[NITRO3, StaticLast, FanBoost(10)]),
     // BIOS 1.13 (OpenSense): a misc 2 write lands in the controller's own flags.
-    group(&["AN515-45"], Reviewed, &[NITRO3, NoGpuMode]),
+    group(&["AN515-45"], Reviewed, &[NITRO3, NoGpuMode, FanBoost(10)]),
     // Linuwu-Sense: the timeout turns the lights off until the next restart.
-    group(&["AN515-54"], Reported, &[NITRO3, NoKbTimeout]),
-    group(&["AN515-46"], Reported, &[NITRO3, NITRO3_MODES, NoFunction7, NoLcdOverdrive, NoBootAnimation]),
-    group(&["AN515-47"], Reported, &[NITRO3, NITRO3_MODES, NoFunction7, NoLcdOverdrive]),
-    group(&["AN517-42"], Reported, &[NITRO3, NITRO3_MODES, NoFunction7]),
-    // ANX is another name of the AN515-58.
-    group(&["AN517-43", "ANX"], Listed, &[NITRO3, NITRO3_MODES, NoFunction7]),
+    group(&["AN515-54"], Reviewed, &[NITRO3, NoKbTimeout, NoLogo]),
+    group(
+        &["AN515-46"],
+        Reviewed,
+        &[NITRO3, NITRO3_MODES, NoFunction7, NoLcdOverdrive, NoBootAnimation, FanBoost(10), BlackResets],
+    ),
+    group(&["AN515-47"], Reviewed, &[NITRO3, NITRO3_MODES, NoFunction7, NoLcdOverdrive, FanBoost(10), BlackResets]),
+    group(&["AN517-42", "AN517-43"], Reviewed, &[NITRO3, NITRO3_MODES, NoFunction7, FanBoost(10), BlackResets]),
+    // Another name of the AN515-58.
+    group(&["ANX"], Listed, &[NITRO3, NITRO3_MODES, NoFunction7, FanBoost(10)]),
     // One BIOS package (2.19). Its ACPI code acts on modes 0, 1 and 4 only.
     group(
         &["AN515-58", "AN517-55"],
@@ -282,101 +296,86 @@ pub static MODELS: &[Model] = &[
         ],
     ),
     // ---- Predator 2023 on: PredatorSense 5
-    group(&["PH16-71", "PH18-71", "PT14-51", "PTX17-71", "PH16-72", "PHN16-72", "PH18-73", "PHN14-51"], Reported, &[]),
+    group(&["PH16-71", "PH18-71", "PT14-51", "PT16-51", "PTX17-71"], Reviewed, &[FanDuty(30)]),
     // BIOS 1.18. The firmware doesn't raise a slow Custom fan with the temperature.
     group(&["PHN16-71", "PHIN16-71"], Reviewed, &[NoFunction7, DirectModes, FanDuty(30)]),
-    // A fan sweep by one of its owners.
-    group(&["PHN18-71"], Reported, &[FanBoost(10)]),
+    // Setting the fan mode to Custom sends the PH16-72 and PH18-72 the stored speed again, scaled as if
+    // it were a duty: never `FanDuty` here, whose speed goes out before the mode.
+    group(&["PH16-72", "PH16-73", "PH18-72", "PH18-73", "PHN16S-I51", "PTN16-51", "T7001"], Reviewed, &[FanBoost(1)]),
+    // The PHN16-72 and PHN18-71 have one BIOS image, and an owner of the PHN18-71 made a fan sweep. Their
+    // code for a light bar is that of the PH3D15-71; their controllers never read it.
+    group(&["PHN14-51", "PHN14-71", "PHN16-72", "PHN18-71"], Reviewed, &[FanBoost(10), NoLightBar]),
+    group(&["PH3D15-71"], Reviewed, &[FanBoost(10)]),
     // One BIOS image (1.28).
     group(&["PHN16-73", "PHN16S-71", "PHIN16S-71", "PHN18-72"], Reviewed, &[NoKbLighting, DirectModes, FanBoost(1)]),
-    group(
-        &[
-            "PH3D15-71",
-            "PT16-51",
-            "PH18-72",
-            "PTN16-51",
-            "T7001",
-            "PH16-73",
-            "PT14-52T",
-            "PHN14-71",
-            "PTN16-71",
-            "PH18-I71",
-            "PH18-I72",
-            "PHN16-I31",
-            "PHN16-I71",
-            "PHN16S-I51",
-            "PHN16S-I71",
-            "PHN18-I71",
-        ],
-        Listed,
-        &[],
-    ),
+    // The keyboard is lit by a USB chip (`hid::kyd100`); on the PH18-I71 that has the mode key only.
+    group(&["PH18-I71", "PHN16-I71", "PHN16S-I71", "PHN18-I71"], Reviewed, &[NoKbLighting, FanBoost(1)]),
+    // Function 7 pairs each mode with the fan table of the next louder one.
+    group(&["PT14-52T"], Reviewed, &[NoFunction7, NoWinKey, FanBoost(1)]),
+    group(&["PH18-I72", "PHN16-I31", "PTN16-71"], Listed, &[]),
     // ---- Nitro 2023 on: NitroSense 5
     // Linuwu-Sense pull request 157.
-    group(&["AN16-41"], Reported, &[NoNeverTimeout]),
-    group(&["AN16-42", "AN16-43", "AN17-41", "AN17-42", "AN17-51"], Reported, &[]),
+    group(&["AN16-41"], Reviewed, &[NoNeverTimeout, FanDuty(30)]),
+    group(&["AN16-51", "AN17-41", "AN17-51", "AN17-71"], Reviewed, &[FanDuty(30)]),
+    group(&["AN16-42", "AN16-43", "AN16-73", "AN17-42", "AN17-72", "ANV14-61", "ANV15-A31"], Reviewed, &[FanBoost(1)]),
+    // A keyboard with the USB chip of the PHN16-I71.
+    group(&["AN16-61", "AN16S-61", "AN18-61"], Reviewed, &[NoKbLighting, FanBoost(1)]),
+    group(&["AN14-41"], Reviewed, &[FanBoost(10), BlackResets, EcoKeepsLimits]),
     // Acer's settings files: no keyboard lighting.
-    group(&["ANV15-41"], Reported, &[NoKbLighting]),
-    group(&["ANV15-52"], Reported, &[NoKbLighting, NoChargeWindow]),
-    group(&["ANV15-42"], Listed, &[NoKbLighting]),
+    group(&["ANV15-41", "ANV15-42"], Reviewed, &[NoKbLighting, FanBoost(1)]),
     // Two boards under one name (BIOS 1.53). ZYQ has the controller's HID interface, ZYP doesn't.
     // ZYP's own code never runs a fan below 23 % (CPU) or 20 % (GPU).
     Model {
-        codes: &["ANV15-51"],
+        codes: &["ANV15-51", "ANV15-52"],
         evidence: Reviewed,
         ec_hid: Some(false),
         quirks: &[NoFunction7, OnlyModes(&[Quiet, Balanced, Performance, Eco]), DirectModes, NoKbLighting, FanDuty(30)],
     },
     Model {
-        codes: &["ANV15-51"],
+        codes: &["ANV15-51", "ANV15-52"],
         evidence: Reviewed,
         ec_hid: Some(true),
         quirks: &[NoFunction7, NoMiscModes, NoKbLighting, FanBoost(1), NoChargeWindow],
     },
     // The Nitro V 16 family, from each model's BIOS (OpenSense).
-    group(&["ANV16-41"], Reviewed, &[NoFunction7, DirectModes, RgbKeyboard, NoZoneSwitch, BlackResets]),
     group(
-        &["ANV16-42", "ANV16-61", "ANV16-A31", "ANV16-A71", "ANV16S-41", "ANV16S-61"],
+        &["ANV16-41"],
         Reviewed,
-        &[NoFunction7, DirectModes, NoKbLighting],
+        &[NoFunction7, DirectModes, EcoKeepsLimits, RgbKeyboard, NoZoneSwitch, BlackResets, FanBoost(10)],
     ),
-    group(&["ANV16-71", "ANV16S-71"], Reviewed, &[NoFunction7, DirectModes, NoKbLighting, FnLock]),
-    group(&["ANV16-72", "ANV16-I31"], Reviewed, &[NoFunction7, NoMiscModes, NoKbLighting]),
+    group(&["ANV16-42", "ANV16-61"], Reviewed, &[NoFunction7, DirectModes, EcoKeepsLimits, NoKbLighting, FanBoost(10)]),
+    group(
+        &["ANV16-A31", "ANV16-A71", "ANV16S-41", "ANV16S-61"],
+        Reviewed,
+        &[NoFunction7, DirectModes, NoKbLighting, FanBoost(1)],
+    ),
+    group(&["ANV16-71"], Reviewed, &[NoFunction7, DirectModes, NoKbLighting, FnLock, FanBoost(10), NoLogo]),
+    group(&["ANV16S-71"], Reviewed, &[NoFunction7, DirectModes, NoKbLighting, FnLock, FanBoost(10)]),
+    group(&["ANV16-72", "ANV16-I31"], Reviewed, &[NoFunction7, NoMiscModes, NoKbLighting, FanBoost(1)]),
+    group(&["ANV17-41", "ANV17-61"], Reviewed, &[FanBoost(10), EcoKeepsLimits]),
+    group(&["ANV17-I31"], Reviewed, &[NoKbLighting, NoWinKey, FanDuty(30)]),
     // Nitro Lite: function 7 is its operating mode, everything else on the gaming interface is empty.
     group(&["NL16-71G"], Reviewed, &[NoMiscModes, NoKbLighting]),
+    group(&["ANV14-62"], Reviewed, &[]),
     group(
         &[
-            "AN14-41",
-            "AN16-51",
-            "AN16-61",
             "AN16-71",
             "AN16-72",
-            "AN16-73",
             "AN16-74",
             "AN16-A71",
             "AN16-A91",
-            "AN16S-61",
-            "AN17-71",
-            "AN17-72",
-            "AN18-61",
             "AN18-71",
             "ANE16-I51",
             "ANE16-N51",
-            "ANV14-61",
-            "ANV14-62",
             "ANV14-71",
-            "ANV15-A31",
             "ANV15-A32",
             "ANV15-I31",
             "ANV16-A33",
             "ANV16-I32",
             "ANV16-I51",
             "ANV16S-I51",
-            "ANV17-41",
-            "ANV17-61",
             "ANV17-71",
             "ANV17-A31",
-            "ANV17-I31",
         ],
         Listed,
         &[],
@@ -481,7 +480,7 @@ mod tests {
         let pt515 = "Predator PT515-51: tested; 4 quirks handled";
         assert_eq!(find("Predator PT515-51", false).describe("Predator PT515-51"), pt515);
         let nitro = "Nitro AN515-54";
-        assert!(find(nitro, false).describe(nitro).ends_with("not tested; 2 quirks handled"));
+        assert!(find(nitro, false).describe(nitro).ends_with("not tested; 3 quirks handled"));
         assert!(GENERIC.describe("").starts_with("Unknown laptop: not a known model"));
     }
 }

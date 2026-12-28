@@ -1,4 +1,35 @@
 # Changelog
+
+## Unreleased
+What the BIOS files of 110 models do with this app's commands was checked in an emulator. No laptop other than
+the PT515-51 was tested.
+- **Fixed, a too slow fan could stay slow:** on 16 more models a Custom speed is the fan's real speed and the
+  firmware doesn't raise it when it gets hot. There the app now never sends less than 30 % and goes to Max
+  when it is too hot (PH16-71, PH18-71, PT14-51, PT16-51, PTX17-71, AN16-41, AN16-51, AN17-41, AN17-51, AN17-71,
+  PT314-52S, PT316-51S, PH517-51, PH517-52, PH517-61, ANV17-I31).
+- **Fixed:** on about 60 more models a Custom speed is added to Auto. The window now says so (`+40%`) and uses
+  the firmware's steps.
+- **Fixed:** Turbo was switched off again at once on the PT315-51, PH517-52, PH717-71, ANV16-41, ANV16-42, ANV16-61,
+  ANV17-41 and ANV17-61, because the firmware's answer looked like a refusal, or it refused only the light.
+- **Fixed:** fans could be missing from the window on the AN515-42, AN515-43, AN515-52 and AN515-53, or a third one
+  shown that is not there.
+- **Fixed:** an EC light bar with fewer than four zones stayed off on the PH315-55, PH317-56 and PH3D15-71.
+- **Fixed:** an all-black keyboard turned red on the AN515-46, AN515-47, AN517-42, AN517-43 and AN14-41.
+- **Fixed:** on the PH315-52, PH317-53 and PH317-54 the backlight timeout went on and off by turns, and the first
+  Win key lock did nothing.
+- **Fixed:** Eco kept the power limits of the mode before it, even Turbo's, on the AN14-41, ANV16-41, ANV16-42,
+  ANV16-61, ANV17-41 and ANV17-61. The app now goes through Quiet first.
+- **Fixed:** "Hotkey event ... (not handled)" appeared for USB-C changes on 26 models and for the macro keys of
+  the PH517-51, PH517-61, PH717-71 and PT917-71.
+- **Fixed:** the window didn't follow the mode key of the ANV17-I31.
+- **Fixed:** the PH717-71 kept GPU level Turbo when its keyboard was slid shut.
+- **Changed, hidden because nothing is behind them:** the logo light on nine models (on four of them it changed
+  keyboard colours), the light bar on the PHN16-72, PHN18-71, PHN14-51 and PHN14-71, keyboard zones the laptop
+  doesn't have, the Win key lock on the PT14-52T and ANV17-I31, and CoolBoost on one PH315-54 and PT315-53 board.
+- **Changed:** on the PHN16-I71, PHN18-I71, PHN16S-I71, PH18-I71, AN16-61, AN16S-61, AN18-61 and ANV17-I31 the BIOS
+  colour controls are hidden, because they do nothing. All of these but the PH18-I71 and ANV17-I31 light the
+  keyboard with a USB chip, which is in the **Lighting** section (Experimental features).
+- **Changed:** the ANV15-52 is treated like the ANV15-51, whose two boards it shares.
 ## 0.3.3 (2026-12-24)
 - **Changed:** one button, **Report a problem**, replaces **Support report** and **Send report**. Its
   window offers both ways, each explained next to its button: **Send** (encrypted, straight to the

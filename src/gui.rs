@@ -2253,6 +2253,17 @@ impl App {
             Some(HwEvent::ModeKey) => self.on_mode_key(),
             Some(HwEvent::TurboKey) if self.ctl.settings.turbo_button => self.on_turbo_button(true),
             Some(HwEvent::PowerChanged) => self.on_power(false),
+            Some(HwEvent::ModeChanged) => {
+                if let Err(e) = self.ctl.follow_firmware_state() {
+                    self.set_status(&e.to_string());
+                }
+                self.sync();
+            }
+            Some(HwEvent::KeyboardSlid) => {
+                if let Err(e) = self.ctl.keyboard_slid() {
+                    self.set_status(&format!("GPU level after moving the keyboard: {e}"));
+                }
+            }
             Some(HwEvent::BatteryChanged) => {
                 if let Err(e) = self.ctl.follow_firmware_state() {
                     self.set_status(&e.to_string());
