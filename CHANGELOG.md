@@ -1,8 +1,8 @@
 # Changelog
 
-## Unreleased
-What the BIOS files of 110 models do with this app's commands was checked in an emulator. No laptop other than
-the PT515-51 was tested.
+## 0.3.4 (2026-12-28)
+What the BIOS files of 110 models do with this app's commands was checked in an emulator. On a real laptop
+this version ran only on the PT515-51, where nothing changes.
 - **Fixed, a too slow fan could stay slow:** on 16 more models a Custom speed is the fan's real speed and the
   firmware doesn't raise it when it gets hot. There the app now never sends less than 30 % and goes to Max
   when it is too hot (PH16-71, PH18-71, PT14-51, PT16-51, PTX17-71, AN16-41, AN16-51, AN17-41, AN17-51, AN17-71,
